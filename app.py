@@ -1,0 +1,884 @@
+import asyncio
+import json
+import os
+import secrets
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Optional
+
+import httpx
+from bs4 import BeautifulSoup
+from fastapi import FastAPI, HTTPException, Header, Depends
+from fastapi.responses import HTMLResponse, FileResponse, Response
+from pydantic import BaseModel
+
+# 환경변수 우선 적용 (기본값 "0000")
+ADMIN_MASTER_PIN = os.environ.get("ADMIN_MASTER_PIN", "0000")
+
+BASE_DIR = Path(__file__).resolve().parent
+HOLDINGS_FILE = BASE_DIR / "user_holdings.json"
+HISTORY_FILE = BASE_DIR / "yesterday_rankings.json"
+USERS_FILE = BASE_DIR / "users.json"
+WATCHLIST_FILE = BASE_DIR / "watchlists.json"
+CUSTOM_INDICES_FILE = BASE_DIR / "custom_indices.json"
+LOGO_FILE = BASE_DIR / "logo.png"
+
+app = FastAPI(title="퀀텀결나라(주) 증시·지수 실시간 레이더")
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://finance.naver.com/",
+}
+
+CACHE = {
+    "rankings": {"ts": 0, "data": None},
+    "indices": {"ts": 0, "data": None},
+}
+
+SESSIONS = {}
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+    device_id: str
+
+
+class AdminLoginRequest(BaseModel):
+    pin: str
+
+
+class UserCreateRequest(BaseModel):
+    username: str
+    password: str
+    name: str
+    expires_at: str
+
+
+class UserUpdateRequest(BaseModel):
+    username: str
+    password: Optional[str] = None
+    name: str
+    expires_at: str
+    is_active: bool
+
+
+class HoldingItem(BaseModel):
+    code: str
+    name: str
+    buy_price: float
+    quantity: int
+
+
+class WatchlistItem(BaseModel):
+    category: str
+    symbol: str
+    name: str
+    memo: Optional[str] = ""
+
+
+class CustomIndexItem(BaseModel):
+    group: str      # "global" or "domestic"
+    name: str
+    symbol: str
+    category: str   # "us_index", "kr_index", "commodity_energy", "commodity_metals", "crypto"
+    unit: str = "pt"
+
+
+class QuotesRequest(BaseModel):
+    codes: list[str]
+
+
+def load_json(path: Path, default):
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def save_json(path: Path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+if not USERS_FILE.exists():
+    initial_users = {
+        "demo_user": {
+            "username": "demo_user",
+            "password": "user1234",
+            "name": "시연 사용자 1",
+            "is_active": True,
+            "device_id": None,
+            "expires_at": "2027-12-31",
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "last_login_at": "",
+        }
+    }
+    save_json(USERS_FILE, initial_users)
+
+
+def get_current_user(authorization: Optional[str] = Header(None)):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="인증 토큰이 없습니다.")
+    token = authorization.split(" ")[1]
+    session = SESSIONS.get(token)
+    if not session or datetime.now().timestamp() > session["expires"]:
+        if token in SESSIONS:
+            del SESSIONS[token]
+        raise HTTPException(status_code=401, detail="인증 세션이 만료되었습니다.")
+    return session
+
+
+def require_admin(session=Depends(get_current_user)):
+    if not session.get("is_admin"):
+        raise HTTPException(status_code=403, detail="관리자 권한이 필요합니다.")
+    return session
+
+
+# ------------------------------------------
+# 1. 국내 순위 수집 (네이버 증권)
+# ------------------------------------------
+async def fetch_naver_ranking_table(client: httpx.AsyncClient, url: str) -> list:
+    try:
+        resp = await client.get(url, headers=HEADERS, timeout=8.0)
+        html = resp.content.decode("euc-kr", errors="replace")
+        soup = BeautifulSoup(html, "html.parser")
+        rows = soup.select("table.type_2 tr")
+        items = []
+        for tr in rows:
+            link = tr.select_one("a.tltle")
+            if not link:
+                continue
+            tds = tr.find_all("td")
+            if len(tds) < 6:
+                continue
+            href = link.get("href", "")
+            code = href.split("code=")[-1][:6] if "code=" in href else ""
+            name = link.get_text(strip=True)
+            price_str = tds[2].get_text(strip=True).replace(",", "")
+            rate_str = tds[4].get_text(strip=True).replace("%", "").replace("+", "")
+            vol_str = tds[5].get_text(strip=True).replace(",", "")
+            try:
+                price = int(price_str)
+                rate = float(rate_str)
+                volume = int(vol_str)
+            except ValueError:
+                continue
+            items.append({
+                "rank": len(items) + 1,
+                "code": code,
+                "name": name,
+                "price": price,
+                "rate": rate,
+                "volume": volume,
+                "category": "stock",
+            })
+            if len(items) >= 10:
+                break
+        return items
+    except Exception:
+        return []
+
+
+async def get_all_domestic_rankings() -> dict:
+    now = time.time()
+    if CACHE["rankings"]["data"] and now - CACHE["rankings"]["ts"] < 5:
+        return CACHE["rankings"]["data"]
+
+    urls = {
+        "kospi_volume": "https://finance.naver.com/sise/sise_quant.naver?sosok=0",
+        "kosdaq_volume": "https://finance.naver.com/sise/sise_quant.naver?sosok=1",
+        "kospi_rise": "https://finance.naver.com/sise/sise_rise.naver?sosok=0",
+        "kosdaq_rise": "https://finance.naver.com/sise/sise_rise.naver?sosok=1",
+        "kospi_fall": "https://finance.naver.com/sise/sise_fall.naver?sosok=0",
+        "kosdaq_fall": "https://finance.naver.com/sise/sise_fall.naver?sosok=1",
+    }
+
+    async with httpx.AsyncClient() as client:
+        tasks = {k: fetch_naver_ranking_table(client, u) for k, u in urls.items()}
+        results = await asyncio.gather(*tasks.values())
+        data = dict(zip(tasks.keys(), results))
+
+    structured = {
+        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "kospi": {
+            "volume": data["kospi_volume"],
+            "rise": data["kospi_rise"],
+            "fall": data["kospi_fall"],
+        },
+        "kosdaq": {
+            "volume": data["kosdaq_volume"],
+            "rise": data["kosdaq_rise"],
+            "fall": data["kosdaq_fall"],
+        },
+    }
+    CACHE["rankings"] = {"ts": now, "data": structured}
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    history = load_json(HISTORY_FILE, {})
+    if today_str not in history and structured["kospi"]["volume"]:
+        history[today_str] = structured
+        for old_key in sorted(history.keys())[:-5]:
+            del history[old_key]
+        save_json(HISTORY_FILE, history)
+    elif datetime.now().hour >= 15 and structured["kospi"]["volume"]:
+        history[today_str] = structured
+        save_json(HISTORY_FILE, history)
+
+    return structured
+
+
+# ------------------------------------------
+# 2. 글로벌 + 국내 주요 지수 및 사용자 지정 항목 수집
+# ------------------------------------------
+async def fetch_json_safe(client: httpx.AsyncClient, url: str):
+    try:
+        r = await client.get(url, headers=HEADERS, timeout=7.0)
+        return r.json()
+    except Exception:
+        return None
+
+
+def parse_naver_basic(raw: dict, name: str, symbol: str, category: str, unit: str = "", removable: bool = False) -> dict:
+    if not raw or not isinstance(raw, dict):
+        return {
+            "name": name, "symbol": symbol, "category": category,
+            "price": "-", "change": "0", "rate": 0.0, "unit": unit, "removable": removable
+        }
+    price = str(raw.get("closePrice", "-"))
+    change = str(raw.get("compareToPreviousClosePrice", "0"))
+    try:
+        rate = float(str(raw.get("fluctuationsRatio", "0")).replace(",", ""))
+    except ValueError:
+        rate = 0.0
+    return {
+        "name": name,
+        "symbol": symbol,
+        "category": category,
+        "price": price,
+        "change": change,
+        "rate": rate,
+        "unit": unit,
+        "removable": removable,
+    }
+
+
+async def fetch_custom_index_quote(client: httpx.AsyncClient, item: dict) -> dict:
+    cat = item.get("category", "us_index")
+    sym = item.get("symbol", "")
+    name = item.get("name", sym)
+    unit = item.get("unit", "pt")
+
+    if cat == "crypto":
+        raw = await fetch_json_safe(client, f"https://api.upbit.com/v1/ticker?markets={sym}")
+        if isinstance(raw, list) and len(raw) > 0:
+            b = raw[0]
+            return {
+                "name": name, "symbol": sym, "category": cat,
+                "price": f"{int(b.get('trade_price', 0)):,}",
+                "change": f"{int(b.get('signed_change_price', 0)):+,}",
+                "rate": round(float(b.get("signed_change_rate", 0)) * 100, 2),
+                "unit": unit, "removable": True,
+            }
+        return {"name": name, "symbol": sym, "category": cat, "price": "-", "change": "0", "rate": 0.0, "unit": unit, "removable": True}
+
+    if cat == "kr_index":
+        url = f"https://m.stock.naver.com/api/index/{sym}/basic"
+    elif cat == "commodity_energy":
+        url = f"https://api.stock.naver.com/marketindex/energy/{sym}"
+    elif cat == "commodity_metals":
+        url = f"https://api.stock.naver.com/marketindex/metals/{sym}"
+    else:
+        url = f"https://api.stock.naver.com/index/{sym}/basic"
+
+    raw = await fetch_json_safe(client, url)
+    return parse_naver_basic(raw, name, sym, cat, unit, removable=True)
+
+
+async def get_global_and_domestic_indices() -> dict:
+    now = time.time()
+    if CACHE["indices"]["data"] and now - CACHE["indices"]["ts"] < 5:
+        return CACHE["indices"]["data"]
+
+    custom_items = load_json(CUSTOM_INDICES_FILE, [])
+
+    async with httpx.AsyncClient() as client:
+        t_kospi = fetch_json_safe(client, "https://m.stock.naver.com/api/index/KOSPI/basic")
+        t_kpi200 = fetch_json_safe(client, "https://m.stock.naver.com/api/index/KPI200/basic")
+        t_kosdaq = fetch_json_safe(client, "https://m.stock.naver.com/api/index/KOSDAQ/basic")
+        t_ksq150 = fetch_json_safe(client, "https://m.stock.naver.com/api/index/KSQ150/basic")
+
+        t_sp500 = fetch_json_safe(client, "https://api.stock.naver.com/index/.INX/basic")
+        t_ndx100 = fetch_json_safe(client, "https://api.stock.naver.com/index/.NDX/basic")
+        t_dow = fetch_json_safe(client, "https://api.stock.naver.com/index/.DJI/basic")
+
+        t_oil = fetch_json_safe(client, "https://api.stock.naver.com/marketindex/energy/CLcv1")
+        t_gold = fetch_json_safe(client, "https://api.stock.naver.com/marketindex/metals/GCcv1")
+        t_btc = fetch_json_safe(client, "https://api.upbit.com/v1/ticker?markets=KRW-BTC")
+
+        custom_tasks = [fetch_custom_index_quote(client, c) for c in custom_items]
+
+        res = await asyncio.gather(
+            t_kospi, t_kpi200, t_kosdaq, t_ksq150,
+            t_sp500, t_ndx100, t_dow, t_oil, t_gold, t_btc,
+            *custom_tasks
+        )
+
+    r_kospi, r_kpi200, r_kosdaq, r_ksq150, r_sp500, r_ndx100, r_dow, r_oil, r_gold, r_btc = res[:10]
+    r_customs = res[10:]
+
+    btc_item = {"name": "비트코인 (BTC)", "symbol": "KRW-BTC", "category": "crypto", "price": "-", "change": "0", "rate": 0.0, "unit": "원", "removable": False}
+    if isinstance(r_btc, list) and len(r_btc) > 0:
+        b = r_btc[0]
+        btc_item["price"] = f"{int(b.get('trade_price', 0)):,}"
+        btc_item["change"] = f"{int(b.get('signed_change_price', 0)):+,}"
+        btc_item["rate"] = round(float(b.get("signed_change_rate", 0)) * 100, 2)
+
+    global_list = [
+        parse_naver_basic(r_sp500, "미국 S&P 500", ".INX", "us_index", "pt"),
+        parse_naver_basic(r_ndx100, "나스닥 100", ".NDX", "us_index", "pt"),
+        parse_naver_basic(r_dow, "다우존스 산업", ".DJI", "us_index", "pt"),
+        parse_naver_basic(r_oil, "크루드오일 (WTI)", "CLcv1", "commodity_energy", "$/배럴"),
+        parse_naver_basic(r_gold, "골드 (국제 금)", "GCcv1", "commodity_metals", "$/온스"),
+        btc_item,
+    ]
+
+    domestic_list = [
+        parse_naver_basic(r_kospi, "코스피 (KOSPI)", "KOSPI", "kr_index", "pt"),
+        parse_naver_basic(r_kpi200, "코스피 200", "KPI200", "kr_index", "pt"),
+        parse_naver_basic(r_kosdaq, "코스닥 (KOSDAQ)", "KOSDAQ", "kr_index", "pt"),
+        parse_naver_basic(r_ksq150, "코스닥 150", "KSQ150", "kr_index", "pt"),
+    ]
+
+    for meta, quote in zip(custom_items, r_customs):
+        if meta.get("group") == "domestic":
+            domestic_list.append(quote)
+        else:
+            global_list.append(quote)
+
+    payload = {
+        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "global": global_list,
+        "domestic": domestic_list,
+    }
+    CACHE["indices"] = {"ts": now, "data": payload}
+    return payload
+
+
+def get_market_session_status() -> dict:
+    now = datetime.now()
+    hm = now.hour * 100 + now.minute
+    weekday = now.weekday()
+
+    if weekday >= 5:
+        return {"phase": "주말 휴장 · 글로벌 크립토 가동", "badge": "주말", "desc": "국내 정규장은 휴장입니다. 글로벌 지수와 비트코인 흐름을 확인하세요."}
+    if 800 <= hm < 900:
+        return {"phase": "개장 전 프리마켓 (08:00~09:00)", "badge": "개장전", "desc": "넥스트레이드(NXT) 프리마켓 및 KRX 장전 동시호가 시간입니다."}
+    if 900 <= hm <= 1530:
+        return {"phase": "국내 정규장 실시간 거래중", "badge": "장중", "desc": "코스피·코스닥 정규장 및 KRX/NXT 거래가 활발히 진행 중입니다 (5초 자동 갱신)."}
+    if 1530 < hm <= 2000:
+        return {"phase": "장 마감 · 애프터마켓 & 야간선물", "badge": "장후/야간", "desc": "정규장 마감. NXT 애프터마켓 및 코스피200 야간선물을 주목하세요."}
+    return {"phase": "야간 거래 · 미국 정규장 및 야간선물", "badge": "야간장", "desc": "미국 본장(S&P500·나스닥100) 및 코스피200 야간선물 실시간 가동 시간입니다."}
+
+
+# ------------------------------------------
+# API 라우트
+# ------------------------------------------
+@app.get("/", response_class=HTMLResponse)
+async def serve_frontend():
+    html_path = BASE_DIR / "index.html"
+    return HTMLResponse(content=html_path.read_text(encoding="utf-8"))
+
+
+@app.get("/logo.png")
+async def serve_logo():
+    if LOGO_FILE.exists():
+        return FileResponse(LOGO_FILE)
+    for png in BASE_DIR.glob("*.png"):
+        return FileResponse(png)
+    return Response(status_code=404)
+
+
+@app.post("/api/auth/login")
+async def user_login(req: LoginRequest):
+    users = load_json(USERS_FILE, {})
+    user = users.get(req.username)
+
+    if not user:
+        raise HTTPException(status_code=401, detail="존재하지 않는 아이디입니다.")
+    if user["password"] != req.password:
+        raise HTTPException(status_code=401, detail="비밀번호가 올바르지 않습니다.")
+    if not user["is_active"]:
+        raise HTTPException(status_code=403, detail="승인 보류 또는 정지된 계정입니다. 관리자에게 문의하세요.")
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    if user["expires_at"] < today_str:
+        raise HTTPException(status_code=403, detail="계정 이용 기간이 만료되었습니다.")
+
+    if not user.get("device_id"):
+        user["device_id"] = req.device_id
+        user["last_login_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        users[req.username] = user
+        save_json(USERS_FILE, users)
+    elif user["device_id"] != req.device_id:
+        raise HTTPException(
+            status_code=403,
+            detail="[2차 배포 차단] 다른 기기에서 이미 등록된 계정입니다.\n기기 교체는 관리자 승인(초기화)이 필요합니다."
+        )
+
+    token = secrets.token_hex(24)
+    SESSIONS[token] = {
+        "username": req.username,
+        "name": user["name"],
+        "is_admin": False,
+        "expires": datetime.now().timestamp() + 86400,
+    }
+    return {"token": token, "name": user["name"], "is_admin": False}
+
+
+@app.post("/api/auth/admin")
+async def admin_login(req: AdminLoginRequest):
+    if req.pin != ADMIN_MASTER_PIN:
+        raise HTTPException(status_code=401, detail="관리자 비밀번호가 일치하지 않습니다.")
+
+    token = secrets.token_hex(24)
+    SESSIONS[token] = {
+        "username": "admin",
+        "name": "마스터 관리자",
+        "is_admin": True,
+        "expires": datetime.now().timestamp() + 86400,
+    }
+    return {"token": token, "name": "마스터 관리자", "is_admin": True}
+
+
+@app.get("/api/auth/verify")
+async def verify_session(session=Depends(get_current_user)):
+    return {"ok": True, "name": session["name"], "is_admin": session["is_admin"]}
+
+
+# ------------------------------------------
+# 관리자 API
+# ------------------------------------------
+@app.get("/api/admin/users")
+async def list_users(session=Depends(require_admin)):
+    users = load_json(USERS_FILE, {})
+    return [{"username": k, **v} for k, v in users.items()]
+
+
+@app.post("/api/admin/users/add")
+async def add_user(req: UserCreateRequest, session=Depends(require_admin)):
+    users = load_json(USERS_FILE, {})
+    if req.username in users:
+        raise HTTPException(status_code=400, detail="이미 존재하는 아이디입니다.")
+
+    users[req.username] = {
+        "username": req.username,
+        "password": req.password,
+        "name": req.name,
+        "is_active": True,
+        "device_id": None,
+        "expires_at": req.expires_at,
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "last_login_at": "",
+    }
+    save_json(USERS_FILE, users)
+    return {"ok": True}
+
+
+@app.post("/api/admin/users/update")
+async def update_user(req: UserUpdateRequest, session=Depends(require_admin)):
+    users = load_json(USERS_FILE, {})
+    if req.username not in users:
+        raise HTTPException(status_code=404, detail="해당 사용자를 찾을 수 없습니다.")
+
+    user = users[req.username]
+    user["name"] = req.name
+    user["expires_at"] = req.expires_at
+    user["is_active"] = req.is_active
+    if req.password:
+        user["password"] = req.password
+
+    users[req.username] = user
+    save_json(USERS_FILE, users)
+    return {"ok": True}
+
+
+@app.post("/api/admin/users/reset_device/{username}")
+async def reset_device(username: str, session=Depends(require_admin)):
+    users = load_json(USERS_FILE, {})
+    if username not in users:
+        raise HTTPException(status_code=404, detail="해당 사용자를 찾을 수 없습니다.")
+
+    users[username]["device_id"] = None
+    save_json(USERS_FILE, users)
+    return {"ok": True}
+
+
+@app.delete("/api/admin/users/{username}")
+async def delete_user(username: str, session=Depends(require_admin)):
+    users = load_json(USERS_FILE, {})
+    if username in users:
+        del users[username]
+        save_json(USERS_FILE, users)
+    return {"ok": True}
+
+
+# ------------------------------------------
+# 사용자 지정 지수 추가/삭제 API
+# ------------------------------------------
+@app.post("/api/indices/add")
+async def add_custom_index(item: CustomIndexItem, session=Depends(get_current_user)):
+    items = load_json(CUSTOM_INDICES_FILE, [])
+    if not any(x["symbol"] == item.symbol for x in items):
+        items.append(item.model_dump())
+        save_json(CUSTOM_INDICES_FILE, items)
+    CACHE["indices"]["ts"] = 0
+    return {"ok": True}
+
+
+@app.delete("/api/indices/{symbol}")
+async def delete_custom_index(symbol: str, session=Depends(get_current_user)):
+    items = load_json(CUSTOM_INDICES_FILE, [])
+    items = [x for x in items if x["symbol"] != symbol]
+    save_json(CUSTOM_INDICES_FILE, items)
+    CACHE["indices"]["ts"] = 0
+    return {"ok": True}
+
+
+# ------------------------------------------
+# 계정별 관심종목 서버 보관 API
+# ------------------------------------------
+@app.get("/api/watchlist")
+async def get_user_watchlist(session=Depends(get_current_user)):
+    all_wl = load_json(WATCHLIST_FILE, {})
+    return {"items": all_wl.get(session["username"], [])}
+
+
+@app.post("/api/watchlist")
+async def add_or_update_watchlist(item: WatchlistItem, session=Depends(get_current_user)):
+    all_wl = load_json(WATCHLIST_FILE, {})
+    user_list = all_wl.get(session["username"], [])
+    updated = False
+    for w in user_list:
+        if w["category"] == item.category and w["symbol"] == item.symbol:
+            w["name"] = item.name
+            w["memo"] = item.memo or ""
+            updated = True
+            break
+    if not updated:
+        user_list.append({
+            "category": item.category,
+            "symbol": item.symbol,
+            "name": item.name,
+            "memo": item.memo or "",
+            "added_at": datetime.now().strftime("%m/%d %H:%M"),
+        })
+    all_wl[session["username"]] = user_list
+    save_json(WATCHLIST_FILE, all_wl)
+    return {"ok": True, "items": user_list}
+
+
+@app.delete("/api/watchlist/{category}/{symbol}")
+async def delete_watchlist_item(category: str, symbol: str, session=Depends(get_current_user)):
+    all_wl = load_json(WATCHLIST_FILE, {})
+    user_list = all_wl.get(session["username"], [])
+    user_list = [w for w in user_list if not (w["category"] == category and w["symbol"] == symbol)]
+    all_wl[session["username"]] = user_list
+    save_json(WATCHLIST_FILE, all_wl)
+    return {"ok": True, "items": user_list}
+
+
+# ------------------------------------------
+# 계정별 보유종목(수량 추매/수정) API
+# ------------------------------------------
+@app.get("/api/holdings")
+async def get_holdings(session=Depends(get_current_user)):
+    all_holdings = load_json(HOLDINGS_FILE, {})
+    holdings = all_holdings.get(session["username"], [])
+    if not holdings:
+        return {"items": [], "summary": {"total_buy": 0, "total_eval": 0, "total_pnl": 0, "total_rate": 0.0}}
+
+    async with httpx.AsyncClient() as client:
+        tasks = [
+            fetch_json_safe(client, f"https://m.stock.naver.com/api/stock/{h['code']}/basic")
+            for h in holdings
+        ]
+        basics = await asyncio.gather(*tasks)
+
+    enriched = []
+    total_buy = 0
+    total_eval = 0
+
+    for h, basic in zip(holdings, basics):
+        cur_price = int(h["buy_price"])
+        day_rate = 0.0
+        if basic and isinstance(basic, dict):
+            try:
+                cur_price = int(str(basic.get("closePrice", cur_price)).replace(",", ""))
+                day_rate = float(str(basic.get("fluctuationsRatio", 0)).replace(",", ""))
+            except ValueError:
+                pass
+
+        qty = int(h["quantity"])
+        buy_p = float(h["buy_price"])
+        buy_amt = buy_p * qty
+        eval_amt = cur_price * qty
+        pnl = eval_amt - buy_amt
+        pnl_rate = round((pnl / buy_amt) * 100, 2) if buy_amt > 0 else 0.0
+
+        total_buy += buy_amt
+        total_eval += eval_amt
+
+        enriched.append({
+            **h,
+            "current_price": cur_price,
+            "day_rate": day_rate,
+            "eval_amount": int(eval_amt),
+            "pnl": int(pnl),
+            "pnl_rate": pnl_rate,
+        })
+
+    total_pnl = total_eval - total_buy
+    total_rate = round((total_pnl / total_buy) * 100, 2) if total_buy > 0 else 0.0
+
+    return {
+        "items": enriched,
+        "summary": {
+            "total_buy": int(total_buy),
+            "total_eval": int(total_eval),
+            "total_pnl": int(total_pnl),
+            "total_rate": total_rate,
+        },
+    }
+
+
+@app.post("/api/holdings")
+async def add_or_update_holding(item: HoldingItem, session=Depends(get_current_user)):
+    all_holdings = load_json(HOLDINGS_FILE, {})
+    holdings = all_holdings.get(session["username"], [])
+    updated = False
+    for h in holdings:
+        if h["code"] == item.code:
+            h["name"] = item.name
+            h["buy_price"] = item.buy_price
+            h["quantity"] = item.quantity
+            updated = True
+            break
+    if not updated:
+        holdings.append(item.model_dump())
+    all_holdings[session["username"]] = holdings
+    save_json(HOLDINGS_FILE, all_holdings)
+    return {"ok": True}
+
+
+@app.delete("/api/holdings/{code}")
+async def delete_holding(code: str, session=Depends(get_current_user)):
+    all_holdings = load_json(HOLDINGS_FILE, {})
+    holdings = all_holdings.get(session["username"], [])
+    all_holdings[session["username"]] = [h for h in holdings if h["code"] != code]
+    save_json(HOLDINGS_FILE, all_holdings)
+    return {"ok": True}
+
+
+# ------------------------------------------
+# 대시보드 및 차트 API
+# ------------------------------------------
+@app.get("/api/dashboard")
+async def get_dashboard_data(session=Depends(get_current_user)):
+    rankings, indices = await asyncio.gather(
+        get_all_domestic_rankings(),
+        get_global_and_domestic_indices(),
+    )
+    history = load_json(HISTORY_FILE, {})
+    dates = sorted(history.keys())
+    today_str = datetime.now().strftime("%Y-%m-%d")
+
+    prev_dates = [d for d in dates if d < today_str]
+    if prev_dates:
+        y_date = prev_dates[-1]
+        yesterday_data = history[y_date]
+    elif dates:
+        y_date = dates[-1]
+        yesterday_data = history[y_date]
+    else:
+        y_date = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        yesterday_data = rankings
+
+    return {
+        "session": get_market_session_status(),
+        "today": rankings,
+        "yesterday_date": y_date,
+        "yesterday": yesterday_data,
+        "indices": indices,
+    }
+
+
+@app.get("/api/search")
+async def search_stock(q: str, session=Depends(get_current_user)):
+    if not q.strip():
+        return {"items": []}
+    url = f"https://ac.stock.naver.com/ac?q={q}&target=stock"
+    async with httpx.AsyncClient() as client:
+        data = await fetch_json_safe(client, url)
+    results = []
+    if data and "items" in data:
+        for item in data["items"][:10]:
+            code = item.get("code", "")
+            if len(code) == 6 and code.isdigit():
+                results.append({
+                    "code": code,
+                    "name": item.get("name", ""),
+                    "market": item.get("typeName", ""),
+                })
+    return {"items": results}
+
+
+@app.post("/api/quotes")
+async def get_batch_quotes(req: QuotesRequest, session=Depends(get_current_user)):
+    if not req.codes:
+        return {"quotes": {}}
+    unique_codes = list(set(req.codes))[:30]
+    async with httpx.AsyncClient() as client:
+        tasks = [
+            fetch_json_safe(client, f"https://m.stock.naver.com/api/stock/{code}/basic")
+            for code in unique_codes
+        ]
+        basics = await asyncio.gather(*tasks)
+
+    quotes = {}
+    for code, basic in zip(unique_codes, basics):
+        if basic and isinstance(basic, dict):
+            try:
+                price = int(str(basic.get("closePrice", "0")).replace(",", ""))
+                rate = float(str(basic.get("fluctuationsRatio", "0")).replace(",", ""))
+                change = str(basic.get("compareToPreviousClosePrice", "0"))
+                quotes[code] = {"price": price, "rate": rate, "change": change}
+            except ValueError:
+                pass
+    return {"quotes": quotes}
+
+
+@app.get("/api/chart")
+async def get_chart_data(category: str, symbol: str, timeframe: str = "15m", session=Depends(get_current_user)):
+    candles = []
+    async with httpx.AsyncClient() as client:
+        if category == "stock":
+            is_minute = timeframe in ("1m", "15m")
+            tf = "minute" if is_minute else "day"
+            count = 300 if timeframe == "15m" else 180
+            url = f"https://fchart.stock.naver.com/sise.nhn?symbol={symbol}&timeframe={tf}&count={count}&requestType=0"
+            try:
+                resp = await client.get(url, headers=HEADERS, timeout=8.0)
+                soup = BeautifulSoup(resp.content.decode("euc-kr", errors="replace"), "html.parser")
+                parsed = []
+                for it in soup.find_all("item"):
+                    parts = it.get("data", "").split("|")
+                    if len(parts) < 5 or parts[1] == "null" or parts[4] == "null":
+                        continue
+                    dt_str, o, h, l, c = parts[:5]
+                    v = float(parts[5]) if len(parts) > 5 and parts[5] not in ("", "null") else 0.0
+                    fmt = "%Y%m%d%H%M" if (is_minute and len(dt_str) == 12) else "%Y%m%d"
+                    if len(dt_str) not in (8, 12):
+                        continue
+                    ts = int(datetime.strptime(dt_str, fmt).timestamp()) + 9 * 3600
+                    parsed.append({
+                        "time": ts, "open": float(o), "high": float(h), "low": float(l), "close": float(c), "volume": v,
+                    })
+
+                if timeframe == "15m" and len(parsed) > 15:
+                    buckets = {}
+                    for p in parsed:
+                        b_key = (p["time"] // 900) * 900
+                        if b_key not in buckets:
+                            buckets[b_key] = {**p, "time": b_key}
+                        else:
+                            buckets[b_key]["high"] = max(buckets[b_key]["high"], p["high"])
+                            buckets[b_key]["low"] = min(buckets[b_key]["low"], p["low"])
+                            buckets[b_key]["close"] = p["close"]
+                            buckets[b_key]["volume"] += p["volume"]
+                    candles = list(buckets.values())[-180:]
+                else:
+                    candles = parsed[-180:]
+            except Exception:
+                candles = []
+
+        elif category == "crypto":
+            ep = "minutes/1" if timeframe == "1m" else ("minutes/15" if timeframe == "15m" else "days")
+            url = f"https://api.upbit.com/v1/candles/{ep}?market={symbol}&count=180"
+            data = await fetch_json_safe(client, url)
+            if isinstance(data, list):
+                for row in reversed(data):
+                    ts = int(row.get("timestamp", 0) // 1000) + 9 * 3600
+                    candles.append({
+                        "time": ts,
+                        "open": float(row["opening_price"]),
+                        "high": float(row["high_price"]),
+                        "low": float(row["low_price"]),
+                        "close": float(row["trade_price"]),
+                        "volume": float(row.get("candle_acc_trade_volume", 0)),
+                    })
+
+        elif category == "kr_index":
+            tf = "minute1" if timeframe == "1m" else ("minute15" if timeframe == "15m" else "day")
+            url = f"https://api.stock.naver.com/chart/domestic/index/{symbol}/{tf}"
+            data = await fetch_json_safe(client, url)
+            if isinstance(data, list):
+                for row in data[-180:]:
+                    dt_raw = str(row.get("localDateTime") or row.get("localDate", ""))
+                    fmt = "%Y%m%d%H%M%S" if len(dt_raw) == 14 else "%Y%m%d"
+                    try:
+                        ts = int(datetime.strptime(dt_raw, fmt).timestamp()) + 9 * 3600
+                        vol = float(row.get("accumulatedTradingVolume") or row.get("tradingVolume") or 0)
+                        candles.append({
+                            "time": ts,
+                            "open": float(row["openPrice"]),
+                            "high": float(row["highPrice"]),
+                            "low": float(row["lowPrice"]),
+                            "close": float(row["closePrice"]),
+                            "volume": vol,
+                        })
+                    except Exception:
+                        continue
+
+        else:
+            if category == "us_index":
+                tf = "minute1" if timeframe == "1m" else ("minute15" if timeframe == "15m" else "day")
+                url = f"https://api.stock.naver.com/chart/world/index/{symbol}/{tf}"
+            elif category == "commodity_energy":
+                url = f"https://api.stock.naver.com/chart/marketindex/energy/{symbol}/day"
+            else:
+                url = f"https://api.stock.naver.com/chart/marketindex/metals/{symbol}/day"
+
+            data = await fetch_json_safe(client, url)
+            if isinstance(data, list):
+                for row in data[-180:]:
+                    dt_raw = str(row.get("localDateTime") or row.get("localDate", ""))
+                    fmt = "%Y%m%d%H%M%S" if len(dt_raw) == 14 else "%Y%m%d"
+                    try:
+                        ts = int(datetime.strptime(dt_raw, fmt).timestamp()) + 9 * 3600
+                        c = float(row["closePrice"])
+                        vol = float(row.get("accumulatedTradingVolume") or row.get("tradingVolume") or 0)
+                        candles.append({
+                            "time": ts,
+                            "open": float(row.get("openPrice") or c),
+                            "high": float(row.get("highPrice") or c),
+                            "low": float(row.get("lowPrice") or c),
+                            "close": c,
+                            "volume": vol,
+                        })
+                    except Exception:
+                        continue
+
+    unique_map = {c["time"]: c for c in candles}
+    return {"candles": [unique_map[k] for k in sorted(unique_map.keys())]}
+
+
+if __name__ == "__main__":
+    import uvicorn
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run("app:app", host="0.0.0.0", port=port, reload=False)

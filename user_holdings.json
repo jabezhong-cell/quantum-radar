@@ -1,0 +1,16 @@
+{
+  "jabes": [
+    {
+      "code": "005930",
+      "name": "삼성전자",
+      "buy_price": 57000.0,
+      "quantity": 1000
+    },
+    {
+      "code": "000660",
+      "name": "SK하이닉스",
+      "buy_price": 25000.0,
+      "quantity": 100
+    }
+  ]
+}
