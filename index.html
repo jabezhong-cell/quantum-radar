@@ -230,6 +230,25 @@
       </div>
     </section>
 
+    <!-- 탭 6: 한·미 주요 경제지표 일정 (소식) -->
+    <section id="tab-news" class="tab-panel hidden">
+      <div class="flex items-center justify-between mb-2">
+        <div>
+          <h2 class="text-xs font-bold text-slate-200">📰 한·미 주요 경제지표 일정</h2>
+          <span id="econUpdatedAt" class="text-[10px] text-slate-400">KST 기준 불러오는 중...</span>
+        </div>
+        <button onclick="refreshEconomicCalendar(true)" class="bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold px-2.5 py-1 rounded-lg border border-slate-700">
+          새로고침
+        </button>
+      </div>
+      <div class="flex items-center gap-1.5 mb-2.5 text-[11px]">
+        <button onclick="setNewsFilter('ALL')" id="news-filter-ALL" class="px-3 py-1 rounded-full font-semibold bg-indigo-600 text-white">전체</button>
+        <button onclick="setNewsFilter('KR')" id="news-filter-KR" class="px-3 py-1 rounded-full font-semibold bg-slate-900 text-slate-400 border border-slate-800">🇰🇷 한국</button>
+        <button onclick="setNewsFilter('US')" id="news-filter-US" class="px-3 py-1 rounded-full font-semibold bg-slate-900 text-slate-400 border border-slate-800">🇺🇸 미국</button>
+      </div>
+      <div id="econCalendarList" class="space-y-2"></div>
+    </section>
+
     <!-- 관리자 전용 탭 -->
     <section id="tab-admin" class="tab-panel hidden">
       <div class="flex items-center justify-between mb-2">
@@ -258,15 +277,16 @@
 
   <!-- 하단 네비게이션 바 -->
   <nav class="fixed bottom-0 inset-x-0 z-30 bg-slate-950/95 backdrop-blur border-t border-slate-800">
-    <div class="max-w-xl mx-auto grid grid-cols-5 text-[10px] font-semibold" id="navBar">
+    <div class="max-w-xl mx-auto grid grid-cols-6 text-[10px] font-semibold" id="navBar">
       <button onclick="switchTab('today')" id="nav-today" class="py-2.5 flex flex-col items-center gap-0.5 text-indigo-400"><span>⚡</span><span>오늘실시간</span></button>
       <button onclick="switchTab('yesterday')" id="nav-yesterday" class="py-2.5 flex flex-col items-center gap-0.5 text-slate-400"><span>📅</span><span>어제마감</span></button>
       <button onclick="switchTab('indices')" id="nav-indices" class="py-2.5 flex flex-col items-center gap-0.5 text-slate-400"><span>🌎</span><span>글로벌지수</span></button>
       <button onclick="switchTab('watchlist')" id="nav-watchlist" class="py-2.5 flex flex-col items-center gap-0.5 text-slate-400"><span>★</span><span>관심종목</span></button>
       <button onclick="switchTab('portfolio')" id="nav-portfolio" class="relative py-2.5 flex flex-col items-center gap-0.5 text-slate-400">
-        <span id="navAlertDot" class="hidden absolute top-2 right-5 w-1.5 h-1.5 rounded-full bg-amber-400"></span>
+        <span id="navAlertDot" class="hidden absolute top-2 right-4 w-1.5 h-1.5 rounded-full bg-amber-400"></span>
         <span>💼</span><span>투자현황</span>
       </button>
+      <button onclick="switchTab('news')" id="nav-news" class="py-2.5 flex flex-col items-center gap-0.5 text-slate-400"><span>📰</span><span>소식</span></button>
       <button onclick="switchTab('admin')" id="nav-admin" class="py-2.5 flex flex-col items-center gap-0.5 text-slate-400 hidden"><span>⚙️</span><span>권한제어</span></button>
     </div>
   </nav>
@@ -501,9 +521,11 @@
       { group: "domestic", category: "kr_index", symbol: "KRX300", name: "KRX 300 지수", unit: "pt" }
     ];
 
+    let econData = null;
+    let newsFilter = "ALL";
     const state = {
-      today: { market: "kospi", type: "volume" },
-      yesterday: { market: "kospi", type: "volume" },
+      today: { market: "kospi", type: "volume", showAll: false },
+      yesterday: { market: "kospi", type: "volume", showAll: false },
       chart: {
         category: "stock", symbol: "", name: "", sub: "", tf: "15m",
         showMA: true, showFib: true, showVol: true, fibLookback: 0, candles: []
@@ -999,15 +1021,15 @@
       document.getElementById("userNameBadge").innerText = userName;
       const navBar = document.getElementById("navBar"), adminNav = document.getElementById("nav-admin");
       if (isAdmin) {
-        navBar.className = "max-w-xl mx-auto grid grid-cols-6 text-[10px] font-semibold";
+        navBar.className = "max-w-xl mx-auto grid grid-cols-7 text-[10px] font-semibold";
         adminNav.classList.remove("hidden");
         loadAdminUsers();
       } else {
-        navBar.className = "max-w-xl mx-auto grid grid-cols-5 text-[10px] font-semibold";
+        navBar.className = "max-w-xl mx-auto grid grid-cols-6 text-[10px] font-semibold";
         adminNav.classList.add("hidden");
       }
       renderAlertLogs();
-      await Promise.all([refreshDashboard(), refreshHoldings(), loadServerWatchlist()]);
+      await Promise.all([refreshDashboard(), refreshHoldings(), loadServerWatchlist(), refreshEconomicCalendar()]);
       updateWatchCountBadge();
       setTimeout(runFibWatchMonitor, 2000);
       setInterval(refreshDashboard, 5000);
@@ -1019,7 +1041,7 @@
     function switchTab(tab) {
       document.querySelectorAll(".tab-panel").forEach(el => el.classList.add("hidden"));
       document.getElementById(`tab-${tab}`).classList.remove("hidden");
-      ["today", "yesterday", "indices", "watchlist", "portfolio", "admin"].forEach(t => {
+      ["today", "yesterday", "indices", "watchlist", "portfolio", "news", "admin"].forEach(t => {
         const nav = document.getElementById(`nav-${t}`);
         if (nav) {
           nav.classList.toggle("text-indigo-400", t === tab);
@@ -1028,6 +1050,7 @@
       });
       if (tab === "portfolio") document.getElementById("navAlertDot").classList.add("hidden");
       if (tab === "watchlist") refreshWatchQuotes();
+      if (tab === "news") refreshEconomicCalendar();
       if (tab === "admin" && isAdmin) loadAdminUsers();
     }
 
@@ -1080,16 +1103,22 @@
       } catch (e) {}
     }
 
+    function toggleShowAllRank(tab) {
+      state[tab].showAll = !state[tab].showAll;
+      renderRankList(tab);
+    }
+
     function renderRankList(tab) {
       if (!appData) return;
-      const { market, type } = state[tab];
-      const items = (appData[tab]?.[market]?.[type]) || [];
+      const { market, type, showAll } = state[tab];
+      const allItems = (appData[tab]?.[market]?.[type]) || [];
       const container = document.getElementById(`list-${tab}`);
-      if (!items.length) {
+      if (!allItems.length) {
         container.innerHTML = `<div class="text-center text-xs text-slate-500 py-8">데이터를 불러오는 중이거나 장 집계 전입니다.</div>`;
         return;
       }
-      container.innerHTML = items.map(item => {
+      const visibleItems = showAll ? allItems.slice(0, 20) : allItems.slice(0, 10);
+      const rowsHtml = visibleItems.map(item => {
         const cls = item.rate > 0 ? "up" : item.rate < 0 ? "down" : "flat";
         const badgeCls = item.rate > 0 ? "bg-up" : item.rate < 0 ? "bg-down" : "bg-slate-800 text-slate-400";
         const star = isWatched("stock", item.code) ? "★" : "☆";
@@ -1098,7 +1127,7 @@
             class="flex items-center justify-between bg-slate-900/90 hover:bg-slate-800/80 border border-slate-800/80 rounded-xl px-3 py-2.5 cursor-pointer">
             <div class="flex items-center gap-2 min-w-0">
               <button onclick="toggleWatchlist(event, 'stock', '${esc(item.code)}', '${esc(item.name)}')" class="text-base text-amber-400 px-0.5">${star}</button>
-              <span class="w-4 text-center text-xs font-bold text-slate-400">${item.rank}</span>
+              <span class="w-5 text-center text-xs font-bold text-slate-400">${item.rank}</span>
               <div class="min-w-0">
                 <div class="text-sm font-semibold text-white truncate">${esc(item.name)}</div>
                 <div class="text-[11px] text-slate-500">거래량 ${item.volume.toLocaleString()}</div>
@@ -1107,6 +1136,84 @@
             <div class="text-right shrink-0 ml-2">
               <div class="text-sm font-bold ${cls}">${item.price.toLocaleString()}원</div>
               <span class="inline-block text-[11px] font-semibold px-1.5 py-0.5 rounded ${badgeCls}">${item.rate > 0 ? "+" : ""}${item.rate.toFixed(2)}%</span>
+            </div>
+          </div>`;
+      }).join("");
+
+      const toggleBtnHtml = allItems.length > 10 ? `
+        <button onclick="toggleShowAllRank('${tab}')"
+          class="w-full mt-2 py-2.5 rounded-xl text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-indigo-300 border border-slate-800 transition">
+          ${showAll ? "▲ 10위까지만 보기" : `+ 10종목 더보기 (11~${Math.min(allItems.length, 20)}위)`}
+        </button>` : "";
+
+      container.innerHTML = rowsHtml + toggleBtnHtml;
+    }
+
+    async function refreshEconomicCalendar(force = false) {
+      if (!token) return;
+      if (econData && !force) {
+        renderEconomicCalendar();
+        return;
+      }
+      try {
+        const res = await fetch("/api/economic-calendar", { headers: authHeaders() });
+        if (!res.ok) return;
+        econData = await res.json();
+        document.getElementById("econUpdatedAt").innerText = `기준: ${econData.updated_at} (${econData.source === "live+schedule" ? "실시간 미국지표 + 한국 주요일정" : "기본 일정"})`;
+        renderEconomicCalendar();
+      } catch (e) {}
+    }
+
+    function setNewsFilter(filter) {
+      newsFilter = filter;
+      ["ALL", "KR", "US"].forEach(f => {
+        const btn = document.getElementById(`news-filter-${f}`);
+        if (btn) {
+          btn.className = f === filter
+            ? "px-3 py-1 rounded-full font-semibold bg-indigo-600 text-white"
+            : "px-3 py-1 rounded-full font-semibold bg-slate-900 text-slate-400 border border-slate-800";
+        }
+      });
+      renderEconomicCalendar();
+    }
+
+    function renderEconomicCalendar() {
+      const container = document.getElementById("econCalendarList");
+      if (!econData || !econData.items || !econData.items.length) {
+        container.innerHTML = `<div class="text-center text-xs text-slate-500 py-8">경제지표 일정을 불러오는 중입니다.</div>`;
+        return;
+      }
+      const filtered = newsFilter === "ALL"
+        ? econData.items
+        : econData.items.filter(it => it.country === newsFilter);
+
+      if (!filtered.length) {
+        container.innerHTML = `<div class="text-center text-xs text-slate-500 py-8">해당 국가의 지표 일정이 없습니다.</div>`;
+        return;
+      }
+
+      container.innerHTML = filtered.map(it => {
+        const flag = it.country === "KR" ? "🇰🇷 한국" : "🇺🇸 미국";
+        const countryCls = it.country === "KR" ? "bg-sky-500/15 text-sky-300 border-sky-500/30" : "bg-indigo-500/15 text-indigo-300 border-indigo-500/30";
+        const impLabel = it.importance === "high" ? "중요" : (it.importance === "medium" ? "보통" : "참고");
+        const impCls = it.importance === "high"
+          ? "bg-red-500/20 text-red-300 border-red-500/40"
+          : (it.importance === "medium" ? "bg-amber-500/20 text-amber-300 border-amber-500/40" : "bg-slate-800 text-slate-400 border-slate-700");
+
+        return `
+          <div class="bg-slate-900/90 border border-slate-800 rounded-xl p-3">
+            <div class="flex items-center justify-between gap-2 mb-1.5">
+              <div class="flex items-center gap-1.5">
+                <span class="text-[10px] font-bold px-1.5 py-0.5 rounded border ${countryCls}">${flag}</span>
+                <span class="text-[10px] font-bold px-1.5 py-0.5 rounded border ${impCls}">${impLabel}</span>
+              </div>
+              <span class="text-[11px] font-semibold text-slate-300">${esc(it.datetime_kst)} KST</span>
+            </div>
+            <div class="text-xs font-bold text-white mb-2">${esc(it.title)}</div>
+            <div class="grid grid-cols-3 gap-2 pt-1.5 border-t border-slate-800/80 text-[10px]">
+              <div><span class="text-slate-500">이전</span> <b class="text-slate-300 ml-1">${esc(it.previous)}</b></div>
+              <div class="text-center"><span class="text-slate-500">예상</span> <b class="text-amber-300 ml-1">${esc(it.forecast)}</b></div>
+              <div class="text-right"><span class="text-slate-500">실제</span> <b class="text-emerald-300 ml-1">${esc(it.actual)}</b></div>
             </div>
           </div>`;
       }).join("");
