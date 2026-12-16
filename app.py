@@ -3,7 +3,8 @@ import json
 import os
 import secrets
 import time
-from datetime import datetime, timedelta
+import urllib.parse
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -15,6 +16,14 @@ from pydantic import BaseModel
 
 # 환경변수 우선 적용 (기본값 "0000")
 ADMIN_MASTER_PIN = os.environ.get("ADMIN_MASTER_PIN", "0000")
+
+# 한국 표준시 (KST, UTC+9)
+KST = timezone(timedelta(hours=9))
+
+
+def now_kst() -> datetime:
+    return datetime.now(KST)
+
 
 BASE_DIR = Path(__file__).resolve().parent
 HOLDINGS_FILE = BASE_DIR / "user_holdings.json"
@@ -34,9 +43,30 @@ HEADERS = {
     "Referer": "https://finance.naver.com/",
 }
 
+YAHOO_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json",
+}
+
+YAHOO_SYMBOL_MAP = {
+    ".INX": "^GSPC",
+    ".NDX": "^NDX",
+    ".DJI": "^DJI",
+    ".SOX": "^SOX",
+    ".RUT": "^RUT",
+    "CLcv1": "CL=F",
+    "GCcv1": "GC=F",
+    "SIcv1": "SI=F",
+    "NGcv1": "NG=F",
+}
+
 CACHE = {
     "rankings": {"ts": 0, "data": None},
     "indices": {"ts": 0, "data": None},
+    "econ": {"ts": 0, "data": None},
 }
 
 SESSIONS = {}
@@ -115,7 +145,7 @@ if not USERS_FILE.exists():
             "is_active": True,
             "device_id": None,
             "expires_at": "2027-12-31",
-            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "created_at": now_kst().strftime("%Y-%m-%d %H:%M:%S"),
             "last_login_at": "",
         }
     }
@@ -127,7 +157,7 @@ def get_current_user(authorization: Optional[str] = Header(None)):
         raise HTTPException(status_code=401, detail="인증 토큰이 없습니다.")
     token = authorization.split(" ")[1]
     session = SESSIONS.get(token)
-    if not session or datetime.now().timestamp() > session["expires"]:
+    if not session or now_kst().timestamp() > session["expires"]:
         if token in SESSIONS:
             del SESSIONS[token]
         raise HTTPException(status_code=401, detail="인증 세션이 만료되었습니다.")
@@ -141,7 +171,7 @@ def require_admin(session=Depends(get_current_user)):
 
 
 # ------------------------------------------
-# 1. 국내 순위 수집 (네이버 증권)
+# 1. 국내 순위 수집 (네이버 증권 TOP 20)
 # ------------------------------------------
 async def fetch_naver_ranking_table(client: httpx.AsyncClient, url: str) -> list:
     try:
@@ -178,7 +208,7 @@ async def fetch_naver_ranking_table(client: httpx.AsyncClient, url: str) -> list
                 "volume": volume,
                 "category": "stock",
             })
-            if len(items) >= 10:
+            if len(items) >= 20:
                 break
         return items
     except Exception:
@@ -204,8 +234,9 @@ async def get_all_domestic_rankings() -> dict:
         results = await asyncio.gather(*tasks.values())
         data = dict(zip(tasks.keys(), results))
 
+    now_dt = now_kst()
     structured = {
-        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "updated_at": now_dt.strftime("%H:%M:%S"),
         "kospi": {
             "volume": data["kospi_volume"],
             "rise": data["kospi_rise"],
@@ -219,15 +250,14 @@ async def get_all_domestic_rankings() -> dict:
     }
     CACHE["rankings"] = {"ts": now, "data": structured}
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    history = load_json(HISTORY_FILE, {})
-    if today_str not in history and structured["kospi"]["volume"]:
+    # 평일 KST 15:30 이후 정규장 마감 스냅샷을 거래일별로 기록
+    today_str = now_dt.strftime("%Y-%m-%d")
+    hm = now_dt.hour * 100 + now_dt.minute
+    if now_dt.weekday() < 5 and hm >= 1530 and structured["kospi"]["volume"]:
+        history = load_json(HISTORY_FILE, {})
         history[today_str] = structured
-        for old_key in sorted(history.keys())[:-5]:
+        for old_key in sorted(history.keys())[:-10]:
             del history[old_key]
-        save_json(HISTORY_FILE, history)
-    elif datetime.now().hour >= 15 and structured["kospi"]["volume"]:
-        history[today_str] = structured
         save_json(HISTORY_FILE, history)
 
     return structured
@@ -236,9 +266,9 @@ async def get_all_domestic_rankings() -> dict:
 # ------------------------------------------
 # 2. 글로벌 + 국내 주요 지수 및 사용자 지정 항목 수집
 # ------------------------------------------
-async def fetch_json_safe(client: httpx.AsyncClient, url: str):
+async def fetch_json_safe(client: httpx.AsyncClient, url: str, headers: dict = None):
     try:
-        r = await client.get(url, headers=HEADERS, timeout=7.0)
+        r = await client.get(url, headers=headers or HEADERS, timeout=7.0)
         return r.json()
     except Exception:
         return None
@@ -362,7 +392,7 @@ async def get_global_and_domestic_indices() -> dict:
             global_list.append(quote)
 
     payload = {
-        "updated_at": datetime.now().strftime("%H:%M:%S"),
+        "updated_at": now_kst().strftime("%H:%M:%S"),
         "global": global_list,
         "domestic": domestic_list,
     }
@@ -371,7 +401,7 @@ async def get_global_and_domestic_indices() -> dict:
 
 
 def get_market_session_status() -> dict:
-    now = datetime.now()
+    now = now_kst()
     hm = now.hour * 100 + now.minute
     weekday = now.weekday()
 
@@ -416,13 +446,13 @@ async def user_login(req: LoginRequest):
     if not user["is_active"]:
         raise HTTPException(status_code=403, detail="승인 보류 또는 정지된 계정입니다. 관리자에게 문의하세요.")
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = now_kst().strftime("%Y-%m-%d")
     if user["expires_at"] < today_str:
         raise HTTPException(status_code=403, detail="계정 이용 기간이 만료되었습니다.")
 
     if not user.get("device_id"):
         user["device_id"] = req.device_id
-        user["last_login_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        user["last_login_at"] = now_kst().strftime("%Y-%m-%d %H:%M:%S")
         users[req.username] = user
         save_json(USERS_FILE, users)
     elif user["device_id"] != req.device_id:
@@ -436,7 +466,7 @@ async def user_login(req: LoginRequest):
         "username": req.username,
         "name": user["name"],
         "is_admin": False,
-        "expires": datetime.now().timestamp() + 86400,
+        "expires": now_kst().timestamp() + 86400,
     }
     return {"token": token, "name": user["name"], "is_admin": False}
 
@@ -451,7 +481,7 @@ async def admin_login(req: AdminLoginRequest):
         "username": "admin",
         "name": "마스터 관리자",
         "is_admin": True,
-        "expires": datetime.now().timestamp() + 86400,
+        "expires": now_kst().timestamp() + 86400,
     }
     return {"token": token, "name": "마스터 관리자", "is_admin": True}
 
@@ -483,7 +513,7 @@ async def add_user(req: UserCreateRequest, session=Depends(require_admin)):
         "is_active": True,
         "device_id": None,
         "expires_at": req.expires_at,
-        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "created_at": now_kst().strftime("%Y-%m-%d %H:%M:%S"),
         "last_login_at": "",
     }
     save_json(USERS_FILE, users)
@@ -576,7 +606,7 @@ async def add_or_update_watchlist(item: WatchlistItem, session=Depends(get_curre
             "symbol": item.symbol,
             "name": item.name,
             "memo": item.memo or "",
-            "added_at": datetime.now().strftime("%m/%d %H:%M"),
+            "added_at": now_kst().strftime("%m/%d %H:%M"),
         })
     all_wl[session["username"]] = user_list
     save_json(WATCHLIST_FILE, all_wl)
@@ -696,7 +726,8 @@ async def get_dashboard_data(session=Depends(get_current_user)):
     )
     history = load_json(HISTORY_FILE, {})
     dates = sorted(history.keys())
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    now_dt = now_kst()
+    today_str = now_dt.strftime("%Y-%m-%d")
 
     prev_dates = [d for d in dates if d < today_str]
     if prev_dates:
@@ -706,7 +737,7 @@ async def get_dashboard_data(session=Depends(get_current_user)):
         y_date = dates[-1]
         yesterday_data = history[y_date]
     else:
-        y_date = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        y_date = (now_dt - timedelta(days=1)).strftime("%Y-%m-%d")
         yesterday_data = rankings
 
     return {
@@ -722,7 +753,7 @@ async def get_dashboard_data(session=Depends(get_current_user)):
 async def search_stock(q: str, session=Depends(get_current_user)):
     if not q.strip():
         return {"items": []}
-    url = f"https://ac.stock.naver.com/ac?q={q}&target=stock"
+    url = f"https://ac.stock.naver.com/ac?q={urllib.parse.quote(q)}&target=stock"
     async with httpx.AsyncClient() as client:
         data = await fetch_json_safe(client, url)
     results = []
@@ -763,6 +794,52 @@ async def get_batch_quotes(req: QuotesRequest, session=Depends(get_current_user)
     return {"quotes": quotes}
 
 
+async def fetch_yahoo_candles(client: httpx.AsyncClient, yahoo_sym: str, timeframe: str) -> list:
+    if timeframe == "1m":
+        interval, yf_range = "1m", "1d"
+    elif timeframe == "15m":
+        interval, yf_range = "15m", "5d"
+    else:
+        interval, yf_range = "1d", "6mo"
+
+    encoded = urllib.parse.quote(yahoo_sym, safe="")
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?interval={interval}&range={yf_range}"
+    data = await fetch_json_safe(client, url, headers=YAHOO_HEADERS)
+    if not data or not isinstance(data, dict):
+        return []
+
+    results = data.get("chart", {}).get("result") or []
+    if not results:
+        return []
+
+    res = results[0]
+    timestamps = res.get("timestamp") or []
+    quote = (res.get("indicators", {}).get("quote") or [{}])[0]
+    opens = quote.get("open") or []
+    highs = quote.get("high") or []
+    lows = quote.get("low") or []
+    closes = quote.get("close") or []
+    vols = quote.get("volume") or []
+
+    candles = []
+    for i, ts in enumerate(timestamps):
+        if i >= len(opens) or i >= len(highs) or i >= len(lows) or i >= len(closes):
+            continue
+        o, h, l, c = opens[i], highs[i], lows[i], closes[i]
+        if o is None or h is None or l is None or c is None:
+            continue
+        v = vols[i] if i < len(vols) and vols[i] is not None else 0
+        candles.append({
+            "time": int(ts) + 9 * 3600,
+            "open": float(o),
+            "high": float(h),
+            "low": float(l),
+            "close": float(c),
+            "volume": float(v),
+        })
+    return candles[-180:]
+
+
 @app.get("/api/chart")
 async def get_chart_data(category: str, symbol: str, timeframe: str = "15m", session=Depends(get_current_user)):
     candles = []
@@ -785,7 +862,7 @@ async def get_chart_data(category: str, symbol: str, timeframe: str = "15m", ses
                     fmt = "%Y%m%d%H%M" if (is_minute and len(dt_str) == 12) else "%Y%m%d"
                     if len(dt_str) not in (8, 12):
                         continue
-                    ts = int(datetime.strptime(dt_str, fmt).timestamp()) + 9 * 3600
+                    ts = int(datetime.strptime(dt_str, fmt).replace(tzinfo=KST).timestamp()) + 9 * 3600
                     parsed.append({
                         "time": ts, "open": float(o), "high": float(h), "low": float(l), "close": float(c), "volume": v,
                     })
@@ -832,7 +909,7 @@ async def get_chart_data(category: str, symbol: str, timeframe: str = "15m", ses
                     dt_raw = str(row.get("localDateTime") or row.get("localDate", ""))
                     fmt = "%Y%m%d%H%M%S" if len(dt_raw) == 14 else "%Y%m%d"
                     try:
-                        ts = int(datetime.strptime(dt_raw, fmt).timestamp()) + 9 * 3600
+                        ts = int(datetime.strptime(dt_raw, fmt).replace(tzinfo=KST).timestamp()) + 9 * 3600
                         vol = float(row.get("accumulatedTradingVolume") or row.get("tradingVolume") or 0)
                         candles.append({
                             "time": ts,
@@ -846,36 +923,229 @@ async def get_chart_data(category: str, symbol: str, timeframe: str = "15m", ses
                         continue
 
         else:
-            if category == "us_index":
-                tf = "minute1" if timeframe == "1m" else ("minute15" if timeframe == "15m" else "day")
-                url = f"https://api.stock.naver.com/chart/world/index/{symbol}/{tf}"
-            elif category == "commodity_energy":
-                url = f"https://api.stock.naver.com/chart/marketindex/energy/{symbol}/day"
-            else:
-                url = f"https://api.stock.naver.com/chart/marketindex/metals/{symbol}/day"
-
-            data = await fetch_json_safe(client, url)
-            if isinstance(data, list):
-                for row in data[-180:]:
-                    dt_raw = str(row.get("localDateTime") or row.get("localDate", ""))
-                    fmt = "%Y%m%d%H%M%S" if len(dt_raw) == 14 else "%Y%m%d"
-                    try:
-                        ts = int(datetime.strptime(dt_raw, fmt).timestamp()) + 9 * 3600
-                        c = float(row["closePrice"])
-                        vol = float(row.get("accumulatedTradingVolume") or row.get("tradingVolume") or 0)
-                        candles.append({
-                            "time": ts,
-                            "open": float(row.get("openPrice") or c),
-                            "high": float(row.get("highPrice") or c),
-                            "low": float(row.get("lowPrice") or c),
-                            "close": c,
-                            "volume": vol,
-                        })
-                    except Exception:
-                        continue
+            yahoo_sym = YAHOO_SYMBOL_MAP.get(symbol, symbol)
+            candles = await fetch_yahoo_candles(client, yahoo_sym, timeframe)
 
     unique_map = {c["time"]: c for c in candles}
     return {"candles": [unique_map[k] for k in sorted(unique_map.keys())]}
+
+
+# ------------------------------------------
+# 4. 한·미 주요 경제지표 일정 API
+# ------------------------------------------
+US_TITLE_KO_MAP = {
+    "CPI": "미국 소비자물가지수 (CPI)",
+    "Core CPI": "미국 근원 소비자물가지수 (Core CPI)",
+    "PPI": "미국 생산자물가지수 (PPI)",
+    "Core PPI": "미국 근원 생산자물가지수 (Core PPI)",
+    "Core PCE": "미국 근원 개인소비지출 (Core PCE)",
+    "PCE": "미국 개인소비지출 (PCE)",
+    "Non-Farm Employment Change": "미국 비농업부문 고용지수 (NFP)",
+    "Unemployment Rate": "미국 실업률",
+    "Unemployment Claims": "미국 신규 실업수당 청구건수",
+    "Federal Funds Rate": "미국 FOMC 기준금리 결정",
+    "FOMC Statement": "미국 FOMC 성명서 발표",
+    "FOMC Press Conference": "파월 연준 의장 기자회견",
+    "GDP": "미국 GDP 성장률",
+    "Retail Sales": "미국 소매판매",
+    "Core Retail Sales": "미국 근원 소매판매",
+    "ISM Manufacturing PMI": "미국 ISM 제조업 PMI",
+    "ISM Services PMI": "미국 ISM 서비스업 PMI",
+}
+
+
+def localize_us_title(title: str) -> str:
+    for key, ko in US_TITLE_KO_MAP.items():
+        if key.lower() in title.lower():
+            return f"{ko} ({title})"
+    return title
+
+
+def build_base_kr_us_schedule(ref_dt: datetime) -> list:
+    """한국 및 미국 핵심 거시경제 지표 기본/보조 일정 (KST 기준)."""
+    def next_day_of_month(day: int, hour: int, minute: int) -> datetime:
+        cand = ref_dt.replace(day=min(day, 28), hour=hour, minute=minute, second=0, microsecond=0)
+        if cand < ref_dt - timedelta(days=3):
+            next_month = (ref_dt.replace(day=1) + timedelta(days=32)).replace(day=min(day, 28), hour=hour, minute=minute, second=0, microsecond=0)
+            return next_month
+        return cand
+
+    entries = [
+        {
+            "country": "KR",
+            "dt": next_day_of_month(1, 9, 0),
+            "title": "한국 수출입동향 (산업통상자원부)",
+            "importance": "high",
+            "previous": "-",
+            "forecast": "-",
+            "actual": "-",
+            "is_live": False,
+        },
+        {
+            "country": "KR",
+            "dt": next_day_of_month(2, 8, 0),
+            "title": "한국 소비자물가지수 (CPI)",
+            "importance": "high",
+            "previous": "-",
+            "forecast": "-",
+            "actual": "-",
+            "is_live": False,
+        },
+        {
+            "country": "KR",
+            "dt": next_day_of_month(15, 10, 0),
+            "title": "한국은행 금융통화위원회 기준금리 결정",
+            "importance": "high",
+            "previous": "-",
+            "forecast": "-",
+            "actual": "-",
+            "is_live": False,
+        },
+        {
+            "country": "KR",
+            "dt": next_day_of_month(23, 8, 0),
+            "title": "한국 GDP 성장률 속보치 (한국은행)",
+            "importance": "high",
+            "previous": "-",
+            "forecast": "-",
+            "actual": "-",
+            "is_live": False,
+        },
+        {
+            "country": "KR",
+            "dt": next_day_of_month(28, 8, 0),
+            "title": "한국 산업생산·소매판매 동향 (통계청)",
+            "importance": "medium",
+            "previous": "-",
+            "forecast": "-",
+            "actual": "-",
+            "is_live": False,
+        },
+    ]
+
+    fallback_us = [
+        {
+            "country": "US",
+            "dt": next_day_of_month(18, 4, 0),
+            "title": "미국 FOMC 기준금리 결정 및 점도표",
+            "importance": "high",
+            "previous": "-",
+            "forecast": "-",
+            "actual": "-",
+            "is_live": False,
+        },
+        {
+            "country": "US",
+            "dt": next_day_of_month(12, 22, 30),
+            "title": "미국 소비자물가지수 (CPI)",
+            "importance": "high",
+            "previous": "-",
+            "forecast": "-",
+            "actual": "-",
+            "is_live": False,
+        },
+        {
+            "country": "US",
+            "dt": next_day_of_month(5, 22, 30),
+            "title": "미국 비농업부문 고용지수 (NFP) · 실업률",
+            "importance": "high",
+            "previous": "-",
+            "forecast": "-",
+            "actual": "-",
+            "is_live": False,
+        },
+        {
+            "country": "US",
+            "dt": next_day_of_month(20, 22, 30),
+            "title": "미국 근원 개인소비지출 물가지수 (Core PCE)",
+            "importance": "high",
+            "previous": "-",
+            "forecast": "-",
+            "actual": "-",
+            "is_live": False,
+        },
+        {
+            "country": "US",
+            "dt": next_day_of_month(26, 22, 30),
+            "title": "미국 GDP 성장률",
+            "importance": "high",
+            "previous": "-",
+            "forecast": "-",
+            "actual": "-",
+            "is_live": False,
+        },
+    ]
+
+    return entries, fallback_us
+
+
+@app.get("/api/economic-calendar")
+async def get_economic_calendar(session=Depends(get_current_user)):
+    now = time.time()
+    if CACHE["econ"]["data"] and now - CACHE["econ"]["ts"] < 300:
+        return CACHE["econ"]["data"]
+
+    ref_dt = now_kst()
+    kr_entries, fallback_us = build_base_kr_us_schedule(ref_dt)
+    live_us_entries = []
+
+    async with httpx.AsyncClient() as client:
+        raw = await fetch_json_safe(
+            client,
+            "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+            headers=YAHOO_HEADERS,
+        )
+
+    if isinstance(raw, list):
+        impact_map = {"High": "high", "Medium": "medium", "Low": "low"}
+        for ev in raw:
+            if ev.get("country") != "USD":
+                continue
+            imp = impact_map.get(ev.get("impact", ""), "low")
+            if imp == "low":
+                continue
+            date_str = ev.get("date", "")
+            try:
+                dt_kst = datetime.fromisoformat(date_str).astimezone(KST)
+            except Exception:
+                continue
+            live_us_entries.append({
+                "country": "US",
+                "dt": dt_kst,
+                "title": localize_us_title(ev.get("title", "")),
+                "importance": imp,
+                "previous": ev.get("previous") or "-",
+                "forecast": ev.get("forecast") or "-",
+                "actual": ev.get("actual") or "-",
+                "is_live": True,
+            })
+
+    combined = kr_entries + (live_us_entries if live_us_entries else fallback_us)
+    combined.sort(key=lambda x: x["dt"])
+
+    items = [
+        {
+            "country": x["country"],
+            "date_kst": x["dt"].strftime("%Y-%m-%d"),
+            "time_kst": x["dt"].strftime("%H:%M"),
+            "datetime_kst": x["dt"].strftime("%Y-%m-%d %H:%M"),
+            "title": x["title"],
+            "importance": x["importance"],
+            "previous": x["previous"],
+            "forecast": x["forecast"],
+            "actual": x["actual"],
+            "is_live": x["is_live"],
+        }
+        for x in combined
+    ]
+
+    payload = {
+        "updated_at": ref_dt.strftime("%Y-%m-%d %H:%M KST"),
+        "source": "live+schedule" if live_us_entries else "schedule",
+        "items": items,
+    }
+    CACHE["econ"] = {"ts": now, "data": payload}
+    return payload
 
 
 if __name__ == "__main__":
