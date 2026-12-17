@@ -42,12 +42,14 @@ LOGO_FILE = BASE_DIR / "logo.png"
 
 SESSION_SECRET = os.environ.get("SESSION_SECRET", f"quantum-radar-{ADMIN_MASTER_PIN}")
 
-# 신규 회원가입 이메일 알림 설정 (Gmail SMTP 등)
-ADMIN_NOTIFY_EMAIL = os.environ.get("ADMIN_NOTIFY_EMAIL", "jabezhong@gmail.com")
-SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+# 신규 회원가입 이메일 알림 설정 (Resend HTTPS API 우선, Gmail SMTP 백업)
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
+RESEND_FROM = os.environ.get("RESEND_FROM", "onboarding@resend.dev").strip()
+ADMIN_NOTIFY_EMAIL = os.environ.get("ADMIN_NOTIFY_EMAIL", "jabezhong@gmail.com").strip()
+SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com").strip()
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
-SMTP_USER = os.environ.get("SMTP_USER", "jabezhong@gmail.com")
-SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
+SMTP_USER = os.environ.get("SMTP_USER", "jabezhong@gmail.com").strip()
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "").strip()
 APP_PUBLIC_URL = os.environ.get("APP_PUBLIC_URL", "").rstrip("/")
 
 app = FastAPI(title="퀀텀결나라(주) 증시·지수 실시간 레이더")
@@ -555,16 +557,10 @@ def get_market_session_status() -> dict:
 # ------------------------------------------
 # API 라우트
 # ------------------------------------------
-def send_signup_notification_email(name: str, username: str, contact: str, requested_at: str):
-    if not SMTP_PASSWORD:
-        print(f"[INFO] SMTP_PASSWORD 미설정 - 회원가입 승인 요청 이메일 발송 생략: {name} ({username})")
-        return
+def send_signup_notification_email(name: str, username: str, contact: str, requested_at: str) -> bool:
     admin_url = f"{APP_PUBLIC_URL}/admin-qg" if APP_PUBLIC_URL else "/admin-qg"
-    msg = EmailMessage()
-    msg["Subject"] = f"[퀀텀증권] 신규 회원가입 승인 요청 - {name} ({username})"
-    msg["From"] = SMTP_USER
-    msg["To"] = ADMIN_NOTIFY_EMAIL
-    msg.set_content(
+    subject = f"[퀀텀증권] 신규 회원가입 승인 요청 - {name} ({username})"
+    body = (
         f"퀀텀결나라(주) 증시·지수 실시간 레이더 신규 회원가입 신청이 접수되었습니다.\n\n"
         f"- 이름: {name}\n"
         f"- 희망 아이디: {username}\n"
@@ -572,15 +568,54 @@ def send_signup_notification_email(name: str, username: str, contact: str, reque
         f"- 신청 일시(KST): {requested_at}\n\n"
         f"관리자 승인 페이지에서 승인 또는 거절해 주세요:\n{admin_url}\n"
     )
-    try:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as server:
-            server.ehlo()
-            server.starttls()
-            server.login(SMTP_USER, SMTP_PASSWORD)
-            server.send_message(msg)
-        print(f"[INFO] 회원가입 알림 이메일 발송 완료: {ADMIN_NOTIFY_EMAIL} <- {username}")
-    except Exception as exc:
-        print(f"[WARN] 회원가입 알림 이메일 발송 실패 ({username}): {exc}")
+
+    # Priority 1: Resend HTTPS API (port 443, works on Render free tier)
+    if RESEND_API_KEY:
+        try:
+            resp = httpx.post(
+                "https://api.resend.com/emails",
+                headers={
+                    "Authorization": f"Bearer {RESEND_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "from": RESEND_FROM,
+                    "to": [ADMIN_NOTIFY_EMAIL],
+                    "subject": subject,
+                    "text": body,
+                },
+                timeout=10.0,
+            )
+            if 200 <= resp.status_code < 300:
+                print(f"[INFO] Resend 이메일 발송 완료 ({resp.status_code}): {ADMIN_NOTIFY_EMAIL} <- {username}")
+                return True
+            print(f"[WARN] Resend 이메일 발송 실패 ({resp.status_code}): {resp.text}")
+            return False
+        except Exception as exc:
+            print(f"[WARN] Resend 이메일 발송 예외 ({username}): {exc}")
+            return False
+
+    # Priority 2: SMTP fallback
+    if SMTP_PASSWORD:
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = SMTP_USER
+        msg["To"] = ADMIN_NOTIFY_EMAIL
+        msg.set_content(body)
+        try:
+            with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as server:
+                server.ehlo()
+                server.starttls()
+                server.login(SMTP_USER, SMTP_PASSWORD)
+                server.send_message(msg)
+            print(f"[INFO] SMTP 이메일 발송 완료: {ADMIN_NOTIFY_EMAIL} <- {username}")
+            return True
+        except Exception as exc:
+            print(f"[WARN] SMTP 이메일 발송 실패 ({username}): {exc}")
+            return False
+
+    print(f"[INFO] RESEND_API_KEY/SMTP_PASSWORD 미설정 - 이메일 발송 생략: {name} ({username})")
+    return False
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -637,11 +672,11 @@ async def user_register(req: RegisterRequest, background_tasks: BackgroundTasks)
     }
     save_json(USERS_FILE, users)
 
-    email_notified = bool(SMTP_PASSWORD)
+    email_notified = bool(RESEND_API_KEY or SMTP_PASSWORD)
     if email_notified:
         background_tasks.add_task(send_signup_notification_email, name, username, contact, requested_at)
     else:
-        print(f"[INFO] 신규 회원가입 대기 등록됨 (SMTP 미설정): {name} ({username}), 연락처: {contact or '-'}")
+        print(f"[INFO] 신규 회원가입 대기 등록됨 (RESEND_API_KEY/SMTP 미설정): {name} ({username}), 연락처: {contact or '-'}")
 
     return {
         "ok": True,
@@ -695,9 +730,15 @@ async def verify_session(session=Depends(get_current_user)):
 # ------------------------------------------
 @app.get("/api/admin/notification-status")
 async def notification_status(session=Depends(require_admin)):
+    resend_ok = bool(RESEND_API_KEY)
+    smtp_ok = bool(SMTP_PASSWORD)
+    active = "resend" if resend_ok else ("smtp" if smtp_ok else "none")
     return {
-        "smtp_configured": bool(SMTP_PASSWORD),
+        "resend_configured": resend_ok,
+        "smtp_configured": smtp_ok,
+        "active_method": active,
         "notify_email": ADMIN_NOTIFY_EMAIL,
+        "resend_from": RESEND_FROM,
         "smtp_host": SMTP_HOST,
         "smtp_port": SMTP_PORT,
         "smtp_user": SMTP_USER,
