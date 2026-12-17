@@ -207,9 +207,12 @@ def _supabase_key_for_path(path: Path) -> str:
 def _supabase_headers(prefer: Optional[str] = None) -> dict:
     headers = {
         "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json",
     }
+    # Only legacy JWT keys (eyJ...) should be sent in Authorization: Bearer.
+    # New Supabase API keys (sb_secret_... / sb_publishable_...) are NOT JWTs.
+    if SUPABASE_KEY and SUPABASE_KEY.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {SUPABASE_KEY}"
     if prefer:
         headers["Prefer"] = prefer
     return headers
@@ -261,8 +264,12 @@ def load_json_strict(path: Path, default):
             print(f"[Supabase load_json_strict 네트워크 오류: {key}] {e}")
             raise HTTPException(status_code=503, detail=f"클라우드 DB({key}) 연결이 일시적으로 불안정합니다. 데이터 보호를 위해 저장을 중단했습니다.")
         if resp.status_code != 200:
-            print(f"[Supabase load_json_strict 실패: {key}] HTTP {resp.status_code}")
-            raise HTTPException(status_code=503, detail=f"클라우드 DB({key}) 조회 실패 (HTTP {resp.status_code}). 데이터 보호를 위해 저장을 중단했습니다.")
+            snippet = (resp.text or "").replace("\n", " ").replace(SUPABASE_KEY, "[REDACTED]")[:120].strip() if SUPABASE_KEY else (resp.text or "").replace("\n", " ")[:120].strip()
+            print(f"[Supabase load_json_strict 실패: {key}] HTTP {resp.status_code} {snippet}")
+            detail_msg = f"클라우드 DB({key}) 조회 실패 (HTTP {resp.status_code}). 데이터 보호를 위해 저장을 중단했습니다."
+            if snippet:
+                detail_msg += f" ({snippet})"
+            raise HTTPException(status_code=503, detail=detail_msg)
         rows = resp.json()
         if isinstance(rows, list) and len(rows) > 0 and "value" in rows[0]:
             val = rows[0]["value"]
