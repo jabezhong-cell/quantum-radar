@@ -33,12 +33,26 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(BASE_DIR)))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-HOLDINGS_FILE = DATA_DIR / "user_holdings.json"
 HISTORY_FILE = DATA_DIR / "yesterday_rankings.json"
 USERS_FILE = DATA_DIR / "users.json"
-WATCHLIST_FILE = DATA_DIR / "watchlists.json"
+WATCHLISTS_FILE = DATA_DIR / "watchlists.json"
+HOLDINGS_FILE = DATA_DIR / "holdings.json"
 CUSTOM_INDICES_FILE = DATA_DIR / "custom_indices.json"
 LOGO_FILE = BASE_DIR / "logo.png"
+
+# Supabase 클라우드 DB (REST API over HTTPS, 추가 pip 패키지 불필요)
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", os.environ.get("SUPABASE_KEY", "")).strip()
+SUPABASE_TABLE = "app_store"
+SUPABASE_CACHE_TTL = 3.0
+SUPABASE_KEY_MAP = {
+    USERS_FILE.name: "users",
+    WATCHLISTS_FILE.name: "watchlists",
+    HOLDINGS_FILE.name: "holdings",
+    CUSTOM_INDICES_FILE.name: "custom_indices",
+    HISTORY_FILE.name: "yesterday_rankings",
+}
+_SUPABASE_CACHE: dict[str, tuple[float, object]] = {}
 
 SESSION_SECRET = os.environ.get("SESSION_SECRET", f"quantum-radar-{ADMIN_MASTER_PIN}")
 
@@ -149,7 +163,56 @@ class QuotesRequest(BaseModel):
     codes: list[str]
 
 
+class CustomIndicesQuotesRequest(BaseModel):
+    items: list[CustomIndexItem]
+
+
+def is_supabase_configured() -> bool:
+    return bool(SUPABASE_URL and SUPABASE_KEY)
+
+
+def _supabase_key_for_path(path: Path) -> str:
+    return SUPABASE_KEY_MAP.get(path.name, path.stem)
+
+
+def _supabase_headers(prefer: Optional[str] = None) -> dict:
+    headers = {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json",
+    }
+    if prefer:
+        headers["Prefer"] = prefer
+    return headers
+
+
 def load_json(path: Path, default):
+    if is_supabase_configured():
+        key = _supabase_key_for_path(path)
+        now_ts = time.time()
+        cached = _SUPABASE_CACHE.get(key)
+        if cached and (now_ts - cached[0]) < SUPABASE_CACHE_TTL:
+            return cached[1]
+        try:
+            url = f"{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}?key=eq.{urllib.parse.quote(key, safe='')}&select=value"
+            resp = httpx.get(url, headers=_supabase_headers(), timeout=5.0)
+            if resp.status_code == 200:
+                rows = resp.json()
+                if isinstance(rows, list) and len(rows) > 0 and "value" in rows[0]:
+                    val = rows[0]["value"]
+                    _SUPABASE_CACHE[key] = (now_ts, val)
+                    return val
+                if isinstance(rows, list) and len(rows) == 0:
+                    # 테이블에 아직 키가 없으면 로컬 파일 폴백 또는 기본값 반환
+                    if path.exists():
+                        try:
+                            return json.loads(path.read_text(encoding="utf-8"))
+                        except Exception:
+                            return default
+                    return default
+        except Exception as e:
+            print(f"[Supabase load_json 오류: {key}] {e}")
+
     if not path.exists():
         return default
     try:
@@ -159,10 +222,38 @@ def load_json(path: Path, default):
 
 
 def save_json(path: Path, data):
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        print(f"[Local save_json 오류: {path.name}] {e}")
+
+    if is_supabase_configured():
+        key = _supabase_key_for_path(path)
+        payload = {
+            "key": key,
+            "value": data,
+            "updated_at": now_kst().isoformat(),
+        }
+        try:
+            url = f"{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}"
+            resp = httpx.post(
+                url,
+                headers=_supabase_headers(prefer="resolution=merge-duplicates,return=minimal"),
+                json=payload,
+                timeout=5.0,
+            )
+            if resp.status_code in (200, 201, 204):
+                _SUPABASE_CACHE[key] = (time.time(), data)
+            else:
+                _SUPABASE_CACHE.pop(key, None)
+                print(f"[Supabase save_json 실패: {key}] HTTP {resp.status_code} {resp.text[:200]}")
+        except Exception as e:
+            _SUPABASE_CACHE.pop(key, None)
+            print(f"[Supabase save_json 오류: {key}] {e}")
 
 
-if not USERS_FILE.exists():
+_initial_existing_users = load_json(USERS_FILE, {})
+if not _initial_existing_users:
     initial_users = {
         "demo_user": {
             "username": "demo_user",
@@ -473,7 +564,7 @@ async def get_global_and_domestic_indices() -> dict:
     if CACHE["indices"]["data"] and now - CACHE["indices"]["ts"] < 5:
         return CACHE["indices"]["data"]
 
-    custom_items = load_json(CUSTOM_INDICES_FILE, [])
+    custom_items = []
 
     async with httpx.AsyncClient() as client:
         t_kospi = fetch_json_safe(client, "https://m.stock.naver.com/api/index/KOSPI/basic")
@@ -733,6 +824,7 @@ async def notification_status(session=Depends(require_admin)):
     resend_ok = bool(RESEND_API_KEY)
     smtp_ok = bool(SMTP_PASSWORD)
     active = "resend" if resend_ok else ("smtp" if smtp_ok else "none")
+    sb_ok = is_supabase_configured()
     return {
         "resend_configured": resend_ok,
         "smtp_configured": smtp_ok,
@@ -743,6 +835,8 @@ async def notification_status(session=Depends(require_admin)):
         "smtp_port": SMTP_PORT,
         "smtp_user": SMTP_USER,
         "app_public_url": APP_PUBLIC_URL,
+        "supabase_configured": sb_ok,
+        "db_mode": "supabase" if sb_ok else "local",
     }
 
 
@@ -819,166 +913,215 @@ async def delete_user(username: str, session=Depends(require_admin)):
 
 
 # ------------------------------------------
-# 사용자 지정 지수 추가/삭제 API
+# 사용자 지정 지수 실시간 시세 (무상태 · 서버 미저장)
 # ------------------------------------------
+@app.post("/api/indices/quotes")
+async def get_custom_indices_quotes(req: CustomIndicesQuotesRequest, session=Depends(get_current_user)):
+    items = req.items[:30]
+    if not items:
+        return {"global": [], "domestic": []}
+
+    async with httpx.AsyncClient() as client:
+        tasks = [fetch_custom_index_quote(client, it.model_dump()) for it in items]
+        quotes = await asyncio.gather(*tasks)
+
+    global_list = []
+    domestic_list = []
+    for meta, quote in zip(items, quotes):
+        if meta.group == "domestic":
+            domestic_list.append(quote)
+        else:
+            global_list.append(quote)
+    return {"global": global_list, "domestic": domestic_list}
+
+
+def _current_user_key(session: dict) -> str:
+    return session.get("username") or ("admin" if session.get("is_admin") else "default")
+
+
+def _load_user_list(path: Path, username: str) -> list:
+    store = load_json(path, {})
+    if isinstance(store, list):
+        return store
+    if isinstance(store, dict):
+        val = store.get(username, [])
+        return val if isinstance(val, list) else []
+    return []
+
+
+def _save_user_list(path: Path, username: str, items: list):
+    store = load_json(path, {})
+    if not isinstance(store, dict):
+        store = {}
+    store[username] = items
+    save_json(path, store)
+
+
+def _storage_mode() -> str:
+    return "supabase" if is_supabase_configured() else "local"
+
+
 @app.get("/api/indices/custom")
 async def list_custom_indices(session=Depends(get_current_user)):
-    return {"items": load_json(CUSTOM_INDICES_FILE, [])}
+    ukey = _current_user_key(session)
+    return {"items": _load_user_list(CUSTOM_INDICES_FILE, ukey), "storage": _storage_mode()}
 
 
 @app.post("/api/indices/add")
 async def add_custom_index(item: CustomIndexItem, session=Depends(get_current_user)):
-    items = load_json(CUSTOM_INDICES_FILE, [])
-    if not any(x["symbol"] == item.symbol for x in items):
-        items.append(item.model_dump())
-        save_json(CUSTOM_INDICES_FILE, items)
+    ukey = _current_user_key(session)
+    items = _load_user_list(CUSTOM_INDICES_FILE, ukey)
+    data = item.model_dump()
+    updated = False
+    for i, existing in enumerate(items):
+        if existing.get("symbol") == data["symbol"] and existing.get("group") == data["group"]:
+            items[i] = data
+            updated = True
+            break
+    if not updated:
+        items.append(data)
+    _save_user_list(CUSTOM_INDICES_FILE, ukey, items)
     CACHE["indices"]["ts"] = 0
-    return {"ok": True}
+    return {"ok": True, "items": items, "storage": _storage_mode()}
 
 
 @app.delete("/api/indices/{symbol}")
 async def delete_custom_index(symbol: str, session=Depends(get_current_user)):
-    items = load_json(CUSTOM_INDICES_FILE, [])
-    items = [x for x in items if x["symbol"] != symbol]
-    save_json(CUSTOM_INDICES_FILE, items)
+    ukey = _current_user_key(session)
+    decoded = urllib.parse.unquote(symbol)
+    items = [x for x in _load_user_list(CUSTOM_INDICES_FILE, ukey) if x.get("symbol") != decoded]
+    _save_user_list(CUSTOM_INDICES_FILE, ukey, items)
     CACHE["indices"]["ts"] = 0
-    return {"ok": True}
+    return {"ok": True, "items": items, "storage": _storage_mode()}
 
 
-# ------------------------------------------
-# 계정별 관심종목 서버 보관 API
-# ------------------------------------------
 @app.get("/api/watchlist")
 async def get_user_watchlist(session=Depends(get_current_user)):
-    all_wl = load_json(WATCHLIST_FILE, {})
-    return {"items": all_wl.get(session["username"], [])}
+    ukey = _current_user_key(session)
+    return {"items": _load_user_list(WATCHLISTS_FILE, ukey), "storage": _storage_mode()}
 
 
 @app.post("/api/watchlist")
 async def add_or_update_watchlist(item: WatchlistItem, session=Depends(get_current_user)):
-    all_wl = load_json(WATCHLIST_FILE, {})
-    user_list = all_wl.get(session["username"], [])
+    ukey = _current_user_key(session)
+    items = _load_user_list(WATCHLISTS_FILE, ukey)
+    data = item.model_dump()
     updated = False
-    for w in user_list:
-        if w["category"] == item.category and w["symbol"] == item.symbol:
-            w["name"] = item.name
-            w["memo"] = item.memo or ""
+    for i, existing in enumerate(items):
+        if existing.get("category") == data["category"] and existing.get("symbol") == data["symbol"]:
+            items[i] = data
             updated = True
             break
     if not updated:
-        user_list.append({
-            "category": item.category,
-            "symbol": item.symbol,
-            "name": item.name,
-            "memo": item.memo or "",
-            "added_at": now_kst().strftime("%m/%d %H:%M"),
-        })
-    all_wl[session["username"]] = user_list
-    save_json(WATCHLIST_FILE, all_wl)
-    return {"ok": True, "items": user_list}
+        items.append(data)
+    _save_user_list(WATCHLISTS_FILE, ukey, items)
+    return {"ok": True, "items": items, "storage": _storage_mode()}
 
 
 @app.delete("/api/watchlist/{category}/{symbol}")
 async def delete_watchlist_item(category: str, symbol: str, session=Depends(get_current_user)):
-    all_wl = load_json(WATCHLIST_FILE, {})
-    user_list = all_wl.get(session["username"], [])
-    user_list = [w for w in user_list if not (w["category"] == category and w["symbol"] == symbol)]
-    all_wl[session["username"]] = user_list
-    save_json(WATCHLIST_FILE, all_wl)
-    return {"ok": True, "items": user_list}
+    ukey = _current_user_key(session)
+    cat_dec = urllib.parse.unquote(category)
+    sym_dec = urllib.parse.unquote(symbol)
+    items = [
+        x for x in _load_user_list(WATCHLISTS_FILE, ukey)
+        if not (x.get("category") == cat_dec and x.get("symbol") == sym_dec)
+    ]
+    _save_user_list(WATCHLISTS_FILE, ukey, items)
+    return {"ok": True, "items": items, "storage": _storage_mode()}
 
 
-# ------------------------------------------
-# 계정별 보유종목(수량 추매/수정) API
-# ------------------------------------------
 @app.get("/api/holdings")
 async def get_holdings(session=Depends(get_current_user)):
-    all_holdings = load_json(HOLDINGS_FILE, {})
-    holdings = all_holdings.get(session["username"], [])
-    if not holdings:
-        return {"items": [], "summary": {"total_buy": 0, "total_eval": 0, "total_pnl": 0, "total_rate": 0.0}}
+    ukey = _current_user_key(session)
+    raw_items = _load_user_list(HOLDINGS_FILE, ukey)
+    if not raw_items:
+        return {
+            "items": [],
+            "summary": {"total_buy": 0, "total_eval": 0, "total_pnl": 0, "total_rate": 0.0},
+            "storage": _storage_mode(),
+        }
 
-    async with httpx.AsyncClient() as client:
-        tasks = [
-            fetch_json_safe(client, f"https://m.stock.naver.com/api/stock/{h['code']}/basic")
-            for h in holdings
-        ]
-        basics = await asyncio.gather(*tasks)
+    codes = [h.get("code", "") for h in raw_items if h.get("code")]
+    price_map = {}
+    if codes:
+        async with httpx.AsyncClient() as client:
+            tasks = [
+                fetch_json_safe(client, f"https://m.stock.naver.com/api/stock/{c}/basic")
+                for c in codes
+            ]
+            basics = await asyncio.gather(*tasks)
+        for c, b in zip(codes, basics):
+            if b and isinstance(b, dict):
+                try:
+                    price_map[c] = int(str(b.get("closePrice", "0")).replace(",", ""))
+                except ValueError:
+                    pass
 
-    enriched = []
+    items = []
     total_buy = 0
     total_eval = 0
-
-    for h, basic in zip(holdings, basics):
-        cur_price = int(h["buy_price"])
-        day_rate = 0.0
-        if basic and isinstance(basic, dict):
-            try:
-                cur_price = int(str(basic.get("closePrice", cur_price)).replace(",", ""))
-                day_rate = float(str(basic.get("fluctuationsRatio", 0)).replace(",", ""))
-            except ValueError:
-                pass
-
-        qty = int(h["quantity"])
-        buy_p = float(h["buy_price"])
-        buy_amt = buy_p * qty
-        eval_amt = cur_price * qty
-        pnl = eval_amt - buy_amt
-        pnl_rate = round((pnl / buy_amt) * 100, 2) if buy_amt > 0 else 0.0
-
-        total_buy += buy_amt
-        total_eval += eval_amt
-
-        enriched.append({
-            **h,
-            "current_price": cur_price,
-            "day_rate": day_rate,
-            "eval_amount": int(eval_amt),
-            "pnl": int(pnl),
+    for h in raw_items:
+        code = h.get("code", "")
+        name = h.get("name", code)
+        buy_price = float(h.get("buy_price", 0))
+        qty = int(h.get("quantity", 0))
+        current_price = price_map.get(code, int(round(buy_price)))
+        buy_amount = int(round(buy_price * qty))
+        eval_amount = int(round(current_price * qty))
+        pnl = eval_amount - buy_amount
+        pnl_rate = round((pnl / buy_amount) * 100, 2) if buy_amount > 0 else 0.0
+        total_buy += buy_amount
+        total_eval += eval_amount
+        items.append({
+            "code": code,
+            "name": name,
+            "buy_price": buy_price,
+            "quantity": qty,
+            "current_price": current_price,
+            "eval_amount": eval_amount,
+            "pnl": pnl,
             "pnl_rate": pnl_rate,
         })
 
     total_pnl = total_eval - total_buy
     total_rate = round((total_pnl / total_buy) * 100, 2) if total_buy > 0 else 0.0
-
     return {
-        "items": enriched,
+        "items": items,
         "summary": {
-            "total_buy": int(total_buy),
-            "total_eval": int(total_eval),
-            "total_pnl": int(total_pnl),
+            "total_buy": total_buy,
+            "total_eval": total_eval,
+            "total_pnl": total_pnl,
             "total_rate": total_rate,
         },
+        "storage": _storage_mode(),
     }
 
 
 @app.post("/api/holdings")
 async def add_or_update_holding(item: HoldingItem, session=Depends(get_current_user)):
-    all_holdings = load_json(HOLDINGS_FILE, {})
-    holdings = all_holdings.get(session["username"], [])
+    ukey = _current_user_key(session)
+    items = _load_user_list(HOLDINGS_FILE, ukey)
+    data = item.model_dump()
     updated = False
-    for h in holdings:
-        if h["code"] == item.code:
-            h["name"] = item.name
-            h["buy_price"] = item.buy_price
-            h["quantity"] = item.quantity
+    for i, existing in enumerate(items):
+        if existing.get("code") == data["code"]:
+            items[i] = data
             updated = True
             break
     if not updated:
-        holdings.append(item.model_dump())
-    all_holdings[session["username"]] = holdings
-    save_json(HOLDINGS_FILE, all_holdings)
-    return {"ok": True}
+        items.append(data)
+    _save_user_list(HOLDINGS_FILE, ukey, items)
+    return {"ok": True, "storage": _storage_mode()}
 
 
 @app.delete("/api/holdings/{code}")
 async def delete_holding(code: str, session=Depends(get_current_user)):
-    all_holdings = load_json(HOLDINGS_FILE, {})
-    holdings = all_holdings.get(session["username"], [])
-    all_holdings[session["username"]] = [h for h in holdings if h["code"] != code]
-    save_json(HOLDINGS_FILE, all_holdings)
-    return {"ok": True}
-
+    ukey = _current_user_key(session)
+    decoded = urllib.parse.unquote(code)
+    items = [x for x in _load_user_list(HOLDINGS_FILE, ukey) if x.get("code") != decoded]
+    _save_user_list(HOLDINGS_FILE, ukey, items)
+    return {"ok": True, "storage": _storage_mode()}
 
 # ------------------------------------------
 # 대시보드 및 차트 API

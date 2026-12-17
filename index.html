@@ -1733,13 +1733,18 @@
         const notifyBanner = document.getElementById("adminNotifyBanner");
         if (notifyBanner && notifyRes && notifyRes.ok) {
           const ns = await notifyRes.json();
+          let emailLine = "";
           if (ns.active_method === "resend") {
-            notifyBanner.innerHTML = `📧 <b class="text-emerald-300">Resend HTTPS 무료 메일 알림 연동됨</b> (${esc(ns.notify_email)})`;
+            emailLine = `📧 <b class="text-emerald-300">Resend HTTPS 무료 메일 알림 연동됨</b> (${esc(ns.notify_email)})`;
           } else if (ns.active_method === "smtp") {
-            notifyBanner.innerHTML = `📧 <b class="text-emerald-300">SMTP 메일 알림 연동됨</b> (${esc(ns.notify_email)})`;
+            emailLine = `📧 <b class="text-emerald-300">SMTP 메일 알림 연동됨</b> (${esc(ns.notify_email)})`;
           } else {
-            notifyBanner.innerHTML = `📧 <b class="text-amber-300">RESEND_API_KEY 미설정</b> (Render 무료 플랜은 Resend HTTPS 사용 권장 · 수신: ${esc(ns.notify_email)})`;
+            emailLine = `📧 <b class="text-amber-300">RESEND_API_KEY 미설정</b> (Render 무료 플랜은 Resend HTTPS 사용 권장 · 수신: ${esc(ns.notify_email)})`;
           }
+          const dbLine = (ns.supabase_configured || ns.db_mode === "supabase")
+            ? `🗄️ <b class="text-emerald-300">Supabase 클라우드 DB 연동됨 — 재배포·기기변경 시 자동 유지</b>`
+            : `🗄️ <b class="text-amber-300">임시 로컬 파일 모드 (SUPABASE_URL 미설정)</b>`;
+          notifyBanner.innerHTML = `<div class="space-y-1"><div>${dbLine}</div><div>${emailLine}</div></div>`;
         }
         if (!usersRes.ok) return;
         const users = await usersRes.json();
