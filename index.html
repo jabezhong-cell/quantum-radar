@@ -1889,20 +1889,110 @@
       document.getElementById("formQty").value = qty;
     }
 
+    const LOCAL_STOCK_INDEX = [
+      { code: "005930", name: "삼성전자", market: "KOSPI" },
+      { code: "005935", name: "삼성전자우", market: "KOSPI" },
+      { code: "000660", name: "SK하이닉스", market: "KOSPI" },
+      { code: "068270", name: "셀트리온", market: "KOSPI" },
+      { code: "068760", name: "셀트리온제약", market: "KOSDAQ" },
+      { code: "005380", name: "현대차", market: "KOSPI" },
+      { code: "000270", name: "기아", market: "KOSPI" },
+      { code: "373220", name: "LG에너지솔루션", market: "KOSPI" },
+      { code: "035420", name: "NAVER", market: "KOSPI" },
+      { code: "035720", name: "카카오", market: "KOSPI" },
+      { code: "323410", name: "카카오뱅크", market: "KOSPI" },
+      { code: "005490", name: "POSCO홀딩스", market: "KOSPI" },
+      { code: "003670", name: "포스코퓨처엠", market: "KOSPI" },
+      { code: "105560", name: "KB금융", market: "KOSPI" },
+      { code: "055550", name: "신한지주", market: "KOSPI" },
+      { code: "207940", name: "삼성바이오로직스", market: "KOSPI" },
+      { code: "086520", name: "에코프로", market: "KOSDAQ" },
+      { code: "247540", name: "에코프로비엠", market: "KOSDAQ" },
+      { code: "034020", name: "두산에너빌리티", market: "KOSPI" },
+      { code: "012450", name: "한화에어로스페이스", market: "KOSPI" },
+      { code: "329180", name: "HD현대중공업", market: "KOSPI" },
+      { code: "196170", name: "알테오젠", market: "KOSDAQ" },
+      { code: "051910", name: "LG화학", market: "KOSPI" },
+      { code: "006400", name: "삼성SDI", market: "KOSPI" },
+      { code: "028260", name: "삼성물산", market: "KOSPI" },
+      { code: "009150", name: "삼성전기", market: "KOSPI" },
+      { code: "066570", name: "LG전자", market: "KOSPI" },
+      { code: "017670", name: "SK텔레콤", market: "KOSPI" },
+      { code: "042700", name: "한미반도체", market: "KOSPI" },
+      { code: "034730", name: "SK", market: "KOSPI" },
+      { code: "402340", name: "SK스퀘어", market: "KOSPI" },
+    ];
+    let _searchAbortCtrl = null;
+    const _searchClientCache = new Map();
+
+    function matchLocalStockIndex(q) {
+      const ql = q.toLowerCase();
+      const prefix = [], sub = [];
+      for (const it of LOCAL_STOCK_INDEX) {
+        const nl = it.name.toLowerCase(), cl = it.code.toLowerCase();
+        if (nl.startsWith(ql) || cl.startsWith(ql)) prefix.push(it);
+        else if (nl.includes(ql) || cl.includes(ql)) sub.push(it);
+      }
+      return [...prefix, ...sub].slice(0, 12);
+    }
+
+    function renderSearchDropdown(items) {
+      const el = document.getElementById("searchResults");
+      if (!el) return;
+      if (!items || !items.length) {
+        el.innerHTML = `<div class="px-3 py-2 text-xs text-slate-500">일치하는 종목이 없습니다.</div>`;
+        return;
+      }
+      el.innerHTML = items.map(it => `
+        <div onclick="selectSearchItem('${esc(it.code)}', '${esc(it.name)}')" class="px-3 py-2 text-xs hover:bg-slate-700 cursor-pointer flex justify-between">
+          <span class="font-semibold text-white">${esc(it.name)}</span>
+          <span class="text-slate-400">${esc(it.code)} · ${esc(it.market)}</span>
+        </div>
+      `).join("");
+    }
+
     function searchStockDebounce() {
+      const q = document.getElementById("searchInput").value.trim();
+      const el = document.getElementById("searchResults");
       clearTimeout(searchTimer);
+      if (_searchAbortCtrl) { _searchAbortCtrl.abort(); _searchAbortCtrl = null; }
+      if (!q) {
+        if (el) el.innerHTML = "";
+        return;
+      }
+      // 1) 1글자 입력 즉시 로컬/캐시 결과 표시 (0ms)
+      const cacheKey = q.toLowerCase();
+      const localHits = _searchClientCache.get(cacheKey) || matchLocalStockIndex(q);
+      if (localHits.length) renderSearchDropdown(localHits);
+
+      // 2) 빠른 디바운스(120ms) + AbortController로 서버 실시간 검색 병합
       searchTimer = setTimeout(async () => {
-        const q = document.getElementById("searchInput").value.trim();
-        if (!q) return;
-        const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`, { headers: authHeaders() });
-        const data = await res.json();
-        document.getElementById("searchResults").innerHTML = data.items.map(it => `
-          <div onclick="selectSearchItem('${esc(it.code)}', '${esc(it.name)}')" class="px-3 py-2 text-xs hover:bg-slate-700 cursor-pointer flex justify-between">
-            <span class="font-semibold text-white">${esc(it.name)}</span>
-            <span class="text-slate-400">${esc(it.code)} · ${esc(it.market)}</span>
-          </div>
-        `).join("");
-      }, 250);
+        const ctrl = new AbortController();
+        _searchAbortCtrl = ctrl;
+        try {
+          const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`, {
+            headers: authHeaders(),
+            signal: ctrl.signal
+          });
+          if (!res.ok) return;
+          const data = await res.json();
+          const remoteItems = Array.isArray(data.items) ? data.items : [];
+          const merged = [];
+          const seen = new Set();
+          for (const it of [...remoteItems, ...matchLocalStockIndex(q)]) {
+            if (it && it.code && !seen.has(it.code)) {
+              seen.add(it.code);
+              merged.push(it);
+            }
+          }
+          if (merged.length) _searchClientCache.set(cacheKey, merged.slice(0, 15));
+          if (document.getElementById("searchInput").value.trim().toLowerCase() === cacheKey) {
+            renderSearchDropdown(merged.slice(0, 15));
+          }
+        } catch (e) {
+          if (e.name !== "AbortError" && localHits.length) renderSearchDropdown(localHits);
+        }
+      }, 120);
     }
 
     function selectSearchItem(code, name) {
@@ -1917,7 +2007,9 @@
       let buy_price = parseFloat(document.getElementById("formPrice").value || "0");
       let quantity = parseInt(document.getElementById("formQty").value || "0", 10);
       if (!code || !name) return alert("종목을 먼저 검색해서 선택해 주세요.");
-      if (buy_price <= 0 || quantity <= 0) return alert("단가와 수량을 정확히 입력해 주세요.");
+      if (!Number.isFinite(buy_price) || buy_price <= 0 || !Number.isFinite(quantity) || quantity <= 0) {
+        return alert("단가와 수량을 정확히 입력해 주세요.");
+      }
 
       if (holdingEditState.mode === "add_more") {
         const totalQty = holdingEditState.oldQty + quantity;
@@ -1925,10 +2017,29 @@
         quantity = totalQty;
       }
 
-      await fetch("/api/holdings", {
-        method: "POST", headers: authHeaders(),
-        body: JSON.stringify({ code, name, buy_price, quantity })
-      });
+      try {
+        const res = await fetch("/api/holdings", {
+          method: "POST", headers: authHeaders(),
+          body: JSON.stringify({ code, name, buy_price, quantity })
+        });
+        if (!res.ok) {
+          let errMsg = `종목 저장에 실패했습니다 (HTTP ${res.status}). 잠시 후 다시 시도해 주세요.`;
+          try {
+            const errData = await res.json();
+            if (errData && errData.detail) errMsg = errData.detail;
+          } catch (_) {}
+          alert(errMsg);
+          return;
+        }
+      } catch (e) {
+        alert("네트워크 오류로 종목을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.");
+        return;
+      }
+
+      const prevBackup = loadBackup("holdings").filter(h => h.code !== code);
+      prevBackup.push({ code, name, buy_price, quantity });
+      saveBackup("holdings", prevBackup);
+
       toggleAddModal(false);
       await refreshHoldings();
       runFibWatchMonitor();

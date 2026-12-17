@@ -266,6 +266,13 @@ def load_json_strict(path: Path, default):
         rows = resp.json()
         if isinstance(rows, list) and len(rows) > 0 and "value" in rows[0]:
             val = rows[0]["value"]
+            if val is None:
+                return default
+            if isinstance(val, str):
+                try:
+                    val = json.loads(val)
+                except Exception:
+                    return default
             _SUPABASE_CACHE[key] = (time.time(), val)
             return val
         if path.exists():
@@ -1290,24 +1297,131 @@ async def get_dashboard_data(session=Depends(get_current_user)):
     }
 
 
+_SEARCH_CACHE: dict[str, tuple[float, list]] = {}
+SEARCH_CACHE_TTL = 180.0
+
+LOCAL_MAJOR_STOCKS = [
+    {"code": "005930", "name": "삼성전자", "market": "KOSPI"},
+    {"code": "005935", "name": "삼성전자우", "market": "KOSPI"},
+    {"code": "000660", "name": "SK하이닉스", "market": "KOSPI"},
+    {"code": "068270", "name": "셀트리온", "market": "KOSPI"},
+    {"code": "068760", "name": "셀트리온제약", "market": "KOSDAQ"},
+    {"code": "005380", "name": "현대차", "market": "KOSPI"},
+    {"code": "000270", "name": "기아", "market": "KOSPI"},
+    {"code": "373220", "name": "LG에너지솔루션", "market": "KOSPI"},
+    {"code": "035420", "name": "NAVER", "market": "KOSPI"},
+    {"code": "035720", "name": "카카오", "market": "KOSPI"},
+    {"code": "323410", "name": "카카오뱅크", "market": "KOSPI"},
+    {"code": "005490", "name": "POSCO홀딩스", "market": "KOSPI"},
+    {"code": "003670", "name": "포스코퓨처엠", "market": "KOSPI"},
+    {"code": "105560", "name": "KB금융", "market": "KOSPI"},
+    {"code": "055550", "name": "신한지주", "market": "KOSPI"},
+    {"code": "086790", "name": "하나금융지주", "market": "KOSPI"},
+    {"code": "316140", "name": "우리금융지주", "market": "KOSPI"},
+    {"code": "207940", "name": "삼성바이오로직스", "market": "KOSPI"},
+    {"code": "086520", "name": "에코프로", "market": "KOSDAQ"},
+    {"code": "247540", "name": "에코프로비엠", "market": "KOSDAQ"},
+    {"code": "034020", "name": "두산에너빌리티", "market": "KOSPI"},
+    {"code": "012450", "name": "한화에어로스페이스", "market": "KOSPI"},
+    {"code": "329180", "name": "HD현대중공업", "market": "KOSPI"},
+    {"code": "267260", "name": "HD현대일렉트릭", "market": "KOSPI"},
+    {"code": "196170", "name": "알테오젠", "market": "KOSDAQ"},
+    {"code": "012330", "name": "현대모비스", "market": "KOSPI"},
+    {"code": "051910", "name": "LG화학", "market": "KOSPI"},
+    {"code": "006400", "name": "삼성SDI", "market": "KOSPI"},
+    {"code": "028260", "name": "삼성물산", "market": "KOSPI"},
+    {"code": "009150", "name": "삼성전기", "market": "KOSPI"},
+    {"code": "066570", "name": "LG전자", "market": "KOSPI"},
+    {"code": "017670", "name": "SK텔레콤", "market": "KOSPI"},
+    {"code": "030200", "name": "KT", "market": "KOSPI"},
+    {"code": "352820", "name": "하이브", "market": "KOSPI"},
+    {"code": "259960", "name": "크래프톤", "market": "KOSPI"},
+    {"code": "042700", "name": "한미반도체", "market": "KOSPI"},
+    {"code": "141080", "name": "리가켐바이오", "market": "KOSDAQ"},
+    {"code": "028300", "name": "HLB", "market": "KOSDAQ"},
+    {"code": "003230", "name": "삼양식품", "market": "KOSPI"},
+    {"code": "010130", "name": "고려아연", "market": "KOSPI"},
+    {"code": "015760", "name": "한국전력", "market": "KOSPI"},
+    {"code": "034730", "name": "SK", "market": "KOSPI"},
+    {"code": "402340", "name": "SK스퀘어", "market": "KOSPI"},
+]
+
+
+def _search_local_stocks(q: str, limit: int = 12) -> list:
+    ql = q.lower()
+    seen = set()
+    pool = []
+    # 1) Static major stocks
+    for item in LOCAL_MAJOR_STOCKS:
+        if item["code"] not in seen:
+            seen.add(item["code"])
+            pool.append(item)
+    # 2) Live TOP 20 rankings cache
+    rdata = CACHE.get("rankings", {}).get("data") or {}
+    for mkt in ("kospi", "kosdaq"):
+        mlabel = "KOSPI" if mkt == "kospi" else "KOSDAQ"
+        sec = rdata.get(mkt) or {}
+        for tp in ("gainers", "volume", "value"):
+            for it in (sec.get(tp) or []):
+                code = str(it.get("code", ""))
+                if len(code) == 6 and code.isdigit() and code not in seen:
+                    seen.add(code)
+                    pool.append({"code": code, "name": it.get("name", ""), "market": mlabel})
+
+    prefix_hits = []
+    sub_hits = []
+    for item in pool:
+        name_l = item["name"].lower()
+        code_l = item["code"].lower()
+        if name_l.startswith(ql) or code_l.startswith(ql):
+            prefix_hits.append(item)
+        elif ql in name_l or ql in code_l:
+            sub_hits.append(item)
+    return (prefix_hits + sub_hits)[:limit]
+
+
 @app.get("/api/search")
 async def search_stock(q: str, session=Depends(get_current_user)):
-    if not q.strip():
+    query = q.strip()
+    if not query:
         return {"items": []}
-    url = f"https://ac.stock.naver.com/ac?q={urllib.parse.quote(q)}&target=stock"
-    async with httpx.AsyncClient() as client:
-        data = await fetch_json_safe(client, url)
-    results = []
-    if data and "items" in data:
-        for item in data["items"][:10]:
-            code = item.get("code", "")
-            if len(code) == 6 and code.isdigit():
-                results.append({
-                    "code": code,
-                    "name": item.get("name", ""),
-                    "market": item.get("typeName", ""),
-                })
-    return {"items": results}
+
+    cache_key = query.lower()
+    now_ts = time.time()
+    cached = _SEARCH_CACHE.get(cache_key)
+    if cached and (now_ts - cached[0]) < SEARCH_CACHE_TTL:
+        return {"items": cached[1], "cached": True}
+
+    local_hits = _search_local_stocks(query, limit=12)
+    remote_hits = []
+    url = f"https://ac.stock.naver.com/ac?q={urllib.parse.quote(query)}&target=stock"
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(url, headers=HEADERS, timeout=2.5)
+            if resp.status_code == 200:
+                data = resp.json()
+                if data and "items" in data:
+                    for item in data["items"][:12]:
+                        code = str(item.get("code", ""))
+                        if len(code) == 6 and code.isdigit():
+                            remote_hits.append({
+                                "code": code,
+                                "name": item.get("name", ""),
+                                "market": item.get("typeName", ""),
+                            })
+    except Exception:
+        pass
+
+    merged = []
+    seen = set()
+    for it in (local_hits + remote_hits):
+        if it["code"] not in seen:
+            seen.add(it["code"])
+            merged.append(it)
+    results = merged[:15]
+    if results:
+        _SEARCH_CACHE[cache_key] = (now_ts, results)
+    return {"items": results, "cached": False}
 
 
 @app.post("/api/quotes")
