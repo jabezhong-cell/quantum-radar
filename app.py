@@ -1,7 +1,9 @@
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import os
-import secrets
 import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
@@ -26,12 +28,17 @@ def now_kst() -> datetime:
 
 
 BASE_DIR = Path(__file__).resolve().parent
-HOLDINGS_FILE = BASE_DIR / "user_holdings.json"
-HISTORY_FILE = BASE_DIR / "yesterday_rankings.json"
-USERS_FILE = BASE_DIR / "users.json"
-WATCHLIST_FILE = BASE_DIR / "watchlists.json"
-CUSTOM_INDICES_FILE = BASE_DIR / "custom_indices.json"
+DATA_DIR = Path(os.environ.get("DATA_DIR", str(BASE_DIR)))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+HOLDINGS_FILE = DATA_DIR / "user_holdings.json"
+HISTORY_FILE = DATA_DIR / "yesterday_rankings.json"
+USERS_FILE = DATA_DIR / "users.json"
+WATCHLIST_FILE = DATA_DIR / "watchlists.json"
+CUSTOM_INDICES_FILE = DATA_DIR / "custom_indices.json"
 LOGO_FILE = BASE_DIR / "logo.png"
+
+SESSION_SECRET = os.environ.get("SESSION_SECRET", f"quantum-radar-{ADMIN_MASTER_PIN}")
 
 app = FastAPI(title="퀀텀결나라(주) 증시·지수 실시간 레이더")
 
@@ -69,13 +76,12 @@ CACHE = {
     "econ": {"ts": 0, "data": None},
 }
 
-SESSIONS = {}
 
 
 class LoginRequest(BaseModel):
     username: str
     password: str
-    device_id: str
+    device_id: Optional[str] = ""
 
 
 class AdminLoginRequest(BaseModel):
@@ -151,16 +157,72 @@ if not USERS_FILE.exists():
     }
     save_json(USERS_FILE, initial_users)
 
+seed_users_raw = os.environ.get("SEED_USERS_JSON", "").strip()
+if seed_users_raw:
+    try:
+        seed_users = json.loads(seed_users_raw)
+        if isinstance(seed_users, dict):
+            existing_users = load_json(USERS_FILE, {})
+            changed = False
+            for uname, udata in seed_users.items():
+                if uname not in existing_users and isinstance(udata, dict):
+                    existing_users[uname] = udata
+                    changed = True
+            if changed:
+                save_json(USERS_FILE, existing_users)
+    except Exception:
+        pass
+
+
+def create_stateless_token(username: str, name: str, is_admin: bool, ttl_seconds: int = 86400) -> str:
+    payload = {
+        "username": username,
+        "name": name,
+        "is_admin": is_admin,
+        "exp": int(now_kst().timestamp()) + ttl_seconds,
+    }
+    payload_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    payload_b64 = base64.urlsafe_b64encode(payload_bytes).decode("ascii").rstrip("=")
+    sig = hmac.new(SESSION_SECRET.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+    sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    return f"{payload_b64}.{sig_b64}"
+
+
+def verify_stateless_token(token: str) -> Optional[dict]:
+    if "." not in token:
+        return None
+    try:
+        payload_b64, sig_b64 = token.split(".", 1)
+        expected_sig = hmac.new(SESSION_SECRET.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).digest()
+        expected_b64 = base64.urlsafe_b64encode(expected_sig).decode("ascii").rstrip("=")
+        if not hmac.compare_digest(sig_b64, expected_b64):
+            return None
+        padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if now_kst().timestamp() > float(payload.get("exp", 0)):
+            return None
+        return payload
+    except Exception:
+        return None
+
 
 def get_current_user(authorization: Optional[str] = Header(None)):
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="인증 토큰이 없습니다.")
     token = authorization.split(" ")[1]
-    session = SESSIONS.get(token)
-    if not session or now_kst().timestamp() > session["expires"]:
-        if token in SESSIONS:
-            del SESSIONS[token]
-        raise HTTPException(status_code=401, detail="인증 세션이 만료되었습니다.")
+    session = verify_stateless_token(token)
+    if not session:
+        raise HTTPException(status_code=401, detail="인증 세션이 만료되었거나 유효하지 않습니다.")
+    if not session.get("is_admin"):
+        users = load_json(USERS_FILE, {})
+        user = users.get(session.get("username"))
+        if not user:
+            raise HTTPException(status_code=401, detail="등록되지 않은 사용자입니다.")
+        if not user.get("is_active"):
+            raise HTTPException(status_code=403, detail="승인 보류 또는 정지된 계정입니다. 관리자에게 문의하세요.")
+        today_str = now_kst().strftime("%Y-%m-%d")
+        if user.get("expires_at", "") < today_str:
+            raise HTTPException(status_code=403, detail="계정 이용 기간이 만료되었습니다.")
     return session
 
 
@@ -171,8 +233,57 @@ def require_admin(session=Depends(get_current_user)):
 
 
 # ------------------------------------------
-# 1. 국내 순위 수집 (네이버 증권 TOP 20)
+# 1. 국내 순위 수집 (네이버 모바일 JSON API 우선 + PC HTML 백업, TOP 20)
 # ------------------------------------------
+MOBILE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    ),
+    "Referer": "https://m.stock.naver.com/",
+    "Accept": "application/json",
+}
+
+
+async def fetch_naver_mobile_ranking(client: httpx.AsyncClient, sort_type: str, market: str, page_size: int = 20) -> list:
+    url = f"https://m.stock.naver.com/api/stocks/{sort_type}/{market}?page=1&pageSize={page_size}"
+    try:
+        resp = await client.get(url, headers=MOBILE_HEADERS, timeout=8.0)
+        if resp.status_code != 200:
+            return []
+        payload = resp.json()
+        stocks = payload.get("stocks") if isinstance(payload, dict) else None
+        if not stocks:
+            return []
+        items = []
+        for s in stocks[:page_size]:
+            code = str(s.get("itemCode", "")).strip()
+            name = str(s.get("stockName", "")).strip()
+            if not code or not name:
+                continue
+            price_str = str(s.get("closePrice", "0")).replace(",", "")
+            rate_str = str(s.get("fluctuationsRatio", "0")).replace(",", "").replace("%", "").replace("+", "")
+            vol_str = str(s.get("accumulatedTradingVolume", "0")).replace(",", "")
+            try:
+                price = int(float(price_str))
+                rate = float(rate_str)
+                volume = int(float(vol_str))
+            except ValueError:
+                continue
+            items.append({
+                "rank": len(items) + 1,
+                "code": code,
+                "name": name,
+                "price": price,
+                "rate": rate,
+                "volume": volume,
+                "category": "stock",
+            })
+        return items
+    except Exception:
+        return []
+
+
 async def fetch_naver_ranking_table(client: httpx.AsyncClient, url: str) -> list:
     try:
         resp = await client.get(url, headers=HEADERS, timeout=8.0)
@@ -215,22 +326,29 @@ async def fetch_naver_ranking_table(client: httpx.AsyncClient, url: str) -> list
         return []
 
 
+async def fetch_ranking_with_fallback(client: httpx.AsyncClient, sort_type: str, market: str, html_url: str) -> list:
+    items = await fetch_naver_mobile_ranking(client, sort_type, market, page_size=20)
+    if items:
+        return items
+    return await fetch_naver_ranking_table(client, html_url)
+
+
 async def get_all_domestic_rankings() -> dict:
     now = time.time()
     if CACHE["rankings"]["data"] and now - CACHE["rankings"]["ts"] < 5:
         return CACHE["rankings"]["data"]
 
-    urls = {
-        "kospi_volume": "https://finance.naver.com/sise/sise_quant.naver?sosok=0",
-        "kosdaq_volume": "https://finance.naver.com/sise/sise_quant.naver?sosok=1",
-        "kospi_rise": "https://finance.naver.com/sise/sise_rise.naver?sosok=0",
-        "kosdaq_rise": "https://finance.naver.com/sise/sise_rise.naver?sosok=1",
-        "kospi_fall": "https://finance.naver.com/sise/sise_fall.naver?sosok=0",
-        "kosdaq_fall": "https://finance.naver.com/sise/sise_fall.naver?sosok=1",
+    specs = {
+        "kospi_volume": ("quantTop", "KOSPI", "https://finance.naver.com/sise/sise_quant.naver?sosok=0"),
+        "kosdaq_volume": ("quantTop", "KOSDAQ", "https://finance.naver.com/sise/sise_quant.naver?sosok=1"),
+        "kospi_rise": ("up", "KOSPI", "https://finance.naver.com/sise/sise_rise.naver?sosok=0"),
+        "kosdaq_rise": ("up", "KOSDAQ", "https://finance.naver.com/sise/sise_rise.naver?sosok=1"),
+        "kospi_fall": ("down", "KOSPI", "https://finance.naver.com/sise/sise_fall.naver?sosok=0"),
+        "kosdaq_fall": ("down", "KOSDAQ", "https://finance.naver.com/sise/sise_fall.naver?sosok=1"),
     }
 
     async with httpx.AsyncClient() as client:
-        tasks = {k: fetch_naver_ranking_table(client, u) for k, u in urls.items()}
+        tasks = {k: fetch_ranking_with_fallback(client, st, mk, u) for k, (st, mk, u) in specs.items()}
         results = await asyncio.gather(*tasks.values())
         data = dict(zip(tasks.keys(), results))
 
@@ -450,25 +568,13 @@ async def user_login(req: LoginRequest):
     if user["expires_at"] < today_str:
         raise HTTPException(status_code=403, detail="계정 이용 기간이 만료되었습니다.")
 
-    if not user.get("device_id"):
-        user["device_id"] = req.device_id
-        user["last_login_at"] = now_kst().strftime("%Y-%m-%d %H:%M:%S")
-        users[req.username] = user
-        save_json(USERS_FILE, users)
-    elif user["device_id"] != req.device_id:
-        raise HTTPException(
-            status_code=403,
-            detail="[2차 배포 차단] 다른 기기에서 이미 등록된 계정입니다.\n기기 교체는 관리자 승인(초기화)이 필요합니다."
-        )
+    user["device_id"] = req.device_id
+    user["last_login_at"] = now_kst().strftime("%Y-%m-%d %H:%M:%S")
+    users[req.username] = user
+    save_json(USERS_FILE, users)
 
-    token = secrets.token_hex(24)
-    SESSIONS[token] = {
-        "username": req.username,
-        "name": user["name"],
-        "is_admin": False,
-        "expires": now_kst().timestamp() + 86400,
-    }
-    return {"token": token, "name": user["name"], "is_admin": False}
+    token = create_stateless_token(req.username, user["name"], is_admin=False)
+    return {"token": token, "username": req.username, "name": user["name"], "is_admin": False}
 
 
 @app.post("/api/auth/admin")
@@ -476,19 +582,13 @@ async def admin_login(req: AdminLoginRequest):
     if req.pin != ADMIN_MASTER_PIN:
         raise HTTPException(status_code=401, detail="관리자 비밀번호가 일치하지 않습니다.")
 
-    token = secrets.token_hex(24)
-    SESSIONS[token] = {
-        "username": "admin",
-        "name": "마스터 관리자",
-        "is_admin": True,
-        "expires": now_kst().timestamp() + 86400,
-    }
-    return {"token": token, "name": "마스터 관리자", "is_admin": True}
+    token = create_stateless_token("admin", "마스터 관리자", is_admin=True)
+    return {"token": token, "username": "admin", "name": "마스터 관리자", "is_admin": True}
 
 
 @app.get("/api/auth/verify")
 async def verify_session(session=Depends(get_current_user)):
-    return {"ok": True, "name": session["name"], "is_admin": session["is_admin"]}
+    return {"ok": True, "username": session.get("username", ""), "name": session["name"], "is_admin": session["is_admin"]}
 
 
 # ------------------------------------------
@@ -561,6 +661,11 @@ async def delete_user(username: str, session=Depends(require_admin)):
 # ------------------------------------------
 # 사용자 지정 지수 추가/삭제 API
 # ------------------------------------------
+@app.get("/api/indices/custom")
+async def list_custom_indices(session=Depends(get_current_user)):
+    return {"items": load_json(CUSTOM_INDICES_FILE, [])}
+
+
 @app.post("/api/indices/add")
 async def add_custom_index(item: CustomIndexItem, session=Depends(get_current_user)):
     items = load_json(CUSTOM_INDICES_FILE, [])
@@ -737,7 +842,7 @@ async def get_dashboard_data(session=Depends(get_current_user)):
         y_date = dates[-1]
         yesterday_data = history[y_date]
     else:
-        y_date = (now_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+        y_date = f"{now_dt.strftime('%Y-%m-%d')} (최근 기준)"
         yesterday_data = rankings
 
     return {
