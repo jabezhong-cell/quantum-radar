@@ -527,6 +527,71 @@ def parse_naver_basic(raw: dict, name: str, symbol: str, category: str, unit: st
     }
 
 
+async def fetch_yahoo_quote(
+    client: httpx.AsyncClient,
+    yahoo_sym: str,
+    name: str,
+    symbol: str,
+    category: str,
+    unit: str = "pt",
+    removable: bool = False,
+) -> Optional[dict]:
+    encoded = urllib.parse.quote(yahoo_sym, safe="")
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?interval=1m&range=1d"
+    raw = await fetch_json_safe(client, url, headers=YAHOO_HEADERS)
+    try:
+        results = (raw or {}).get("chart", {}).get("result") or []
+        if not results:
+            return None
+        meta = results[0].get("meta") or {}
+        price = meta.get("regularMarketPrice")
+        if price is None:
+            return None
+        price_f = float(price)
+        prev = meta.get("chartPreviousClose")
+        if prev is None:
+            prev = meta.get("previousClose")
+        prev_f = float(prev) if prev is not None else price_f
+        diff = price_f - prev_f
+        rate = round((diff / prev_f) * 100, 2) if prev_f else 0.0
+        return {
+            "name": name,
+            "symbol": symbol,
+            "category": category,
+            "price": f"{price_f:,.2f}",
+            "change": f"{diff:+,.2f}",
+            "rate": rate,
+            "unit": unit,
+            "removable": removable,
+            "source": "yahoo",
+            "market_time": meta.get("regularMarketTime"),
+        }
+    except Exception:
+        return None
+
+
+async def fetch_yahoo_or_naver_quote(
+    client: httpx.AsyncClient,
+    naver_url: str,
+    name: str,
+    symbol: str,
+    category: str,
+    unit: str = "pt",
+    removable: bool = False,
+) -> dict:
+    yahoo_sym = YAHOO_SYMBOL_MAP.get(symbol)
+    if not yahoo_sym and (symbol.startswith("^") or symbol.endswith("=F")):
+        yahoo_sym = symbol
+
+    if yahoo_sym:
+        yq = await fetch_yahoo_quote(client, yahoo_sym, name, symbol, category, unit, removable=removable)
+        if yq:
+            return yq
+
+    raw = await fetch_json_safe(client, naver_url)
+    return parse_naver_basic(raw, name, symbol, category, unit, removable=removable)
+
+
 async def fetch_custom_index_quote(client: httpx.AsyncClient, item: dict) -> dict:
     cat = item.get("category", "us_index")
     sym = item.get("symbol", "")
@@ -548,15 +613,17 @@ async def fetch_custom_index_quote(client: httpx.AsyncClient, item: dict) -> dic
 
     if cat == "kr_index":
         url = f"https://m.stock.naver.com/api/index/{sym}/basic"
-    elif cat == "commodity_energy":
+        raw = await fetch_json_safe(client, url)
+        return parse_naver_basic(raw, name, sym, cat, unit, removable=True)
+
+    if cat == "commodity_energy":
         url = f"https://api.stock.naver.com/marketindex/energy/{sym}"
     elif cat == "commodity_metals":
         url = f"https://api.stock.naver.com/marketindex/metals/{sym}"
     else:
         url = f"https://api.stock.naver.com/index/{sym}/basic"
 
-    raw = await fetch_json_safe(client, url)
-    return parse_naver_basic(raw, name, sym, cat, unit, removable=True)
+    return await fetch_yahoo_or_naver_quote(client, url, name, sym, cat, unit, removable=True)
 
 
 async def get_global_and_domestic_indices() -> dict:
@@ -572,12 +639,12 @@ async def get_global_and_domestic_indices() -> dict:
         t_kosdaq = fetch_json_safe(client, "https://m.stock.naver.com/api/index/KOSDAQ/basic")
         t_ksq150 = fetch_json_safe(client, "https://m.stock.naver.com/api/index/KSQ150/basic")
 
-        t_sp500 = fetch_json_safe(client, "https://api.stock.naver.com/index/.INX/basic")
-        t_ndx100 = fetch_json_safe(client, "https://api.stock.naver.com/index/.NDX/basic")
-        t_dow = fetch_json_safe(client, "https://api.stock.naver.com/index/.DJI/basic")
+        t_sp500 = fetch_yahoo_or_naver_quote(client, "https://api.stock.naver.com/index/.INX/basic", "미국 S&P 500", ".INX", "us_index", "pt")
+        t_ndx100 = fetch_yahoo_or_naver_quote(client, "https://api.stock.naver.com/index/.NDX/basic", "나스닥 100", ".NDX", "us_index", "pt")
+        t_dow = fetch_yahoo_or_naver_quote(client, "https://api.stock.naver.com/index/.DJI/basic", "다우존스 산업", ".DJI", "us_index", "pt")
 
-        t_oil = fetch_json_safe(client, "https://api.stock.naver.com/marketindex/energy/CLcv1")
-        t_gold = fetch_json_safe(client, "https://api.stock.naver.com/marketindex/metals/GCcv1")
+        t_oil = fetch_yahoo_or_naver_quote(client, "https://api.stock.naver.com/marketindex/energy/CLcv1", "크루드오일 (WTI)", "CLcv1", "commodity_energy", "$/배럴")
+        t_gold = fetch_yahoo_or_naver_quote(client, "https://api.stock.naver.com/marketindex/metals/GCcv1", "골드 (국제 금)", "GCcv1", "commodity_metals", "$/온스")
         t_btc = fetch_json_safe(client, "https://api.upbit.com/v1/ticker?markets=KRW-BTC")
 
         custom_tasks = [fetch_custom_index_quote(client, c) for c in custom_items]
@@ -588,7 +655,7 @@ async def get_global_and_domestic_indices() -> dict:
             *custom_tasks
         )
 
-    r_kospi, r_kpi200, r_kosdaq, r_ksq150, r_sp500, r_ndx100, r_dow, r_oil, r_gold, r_btc = res[:10]
+    r_kospi, r_kpi200, r_kosdaq, r_ksq150, q_sp500, q_ndx100, q_dow, q_oil, q_gold, r_btc = res[:10]
     r_customs = res[10:]
 
     btc_item = {"name": "비트코인 (BTC)", "symbol": "KRW-BTC", "category": "crypto", "price": "-", "change": "0", "rate": 0.0, "unit": "원", "removable": False}
@@ -599,11 +666,11 @@ async def get_global_and_domestic_indices() -> dict:
         btc_item["rate"] = round(float(b.get("signed_change_rate", 0)) * 100, 2)
 
     global_list = [
-        parse_naver_basic(r_sp500, "미국 S&P 500", ".INX", "us_index", "pt"),
-        parse_naver_basic(r_ndx100, "나스닥 100", ".NDX", "us_index", "pt"),
-        parse_naver_basic(r_dow, "다우존스 산업", ".DJI", "us_index", "pt"),
-        parse_naver_basic(r_oil, "크루드오일 (WTI)", "CLcv1", "commodity_energy", "$/배럴"),
-        parse_naver_basic(r_gold, "골드 (국제 금)", "GCcv1", "commodity_metals", "$/온스"),
+        q_sp500,
+        q_ndx100,
+        q_dow,
+        q_oil,
+        q_gold,
         btc_item,
     ]
 
