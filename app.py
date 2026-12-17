@@ -950,44 +950,90 @@ async def get_chart_data(category: str, symbol: str, timeframe: str = "15m", ses
     candles = []
     async with httpx.AsyncClient() as client:
         if category == "stock":
-            is_minute = timeframe in ("1m", "15m")
-            tf = "minute" if is_minute else "day"
-            count = 300 if timeframe == "15m" else 180
-            url = f"https://fchart.stock.naver.com/sise.nhn?symbol={symbol}&timeframe={tf}&count={count}&requestType=0"
-            try:
-                resp = await client.get(url, headers=HEADERS, timeout=8.0)
-                soup = BeautifulSoup(resp.content.decode("euc-kr", errors="replace"), "html.parser")
-                parsed = []
-                for it in soup.find_all("item"):
-                    parts = it.get("data", "").split("|")
-                    if len(parts) < 5 or parts[1] == "null" or parts[4] == "null":
-                        continue
-                    dt_str, o, h, l, c = parts[:5]
-                    v = float(parts[5]) if len(parts) > 5 and parts[5] not in ("", "null") else 0.0
-                    fmt = "%Y%m%d%H%M" if (is_minute and len(dt_str) == 12) else "%Y%m%d"
-                    if len(dt_str) not in (8, 12):
-                        continue
-                    ts = int(datetime.strptime(dt_str, fmt).replace(tzinfo=KST).timestamp()) + 9 * 3600
-                    parsed.append({
-                        "time": ts, "open": float(o), "high": float(h), "low": float(l), "close": float(c), "volume": v,
-                    })
-
-                if timeframe == "15m" and len(parsed) > 15:
-                    buckets = {}
-                    for p in parsed:
-                        b_key = (p["time"] // 900) * 900
-                        if b_key not in buckets:
-                            buckets[b_key] = {**p, "time": b_key}
+            # 1) Naver Mobile JSON chart API (fast & reliable for minute15 / day)
+            if timeframe == "15m":
+                nv_url = f"https://api.stock.naver.com/chart/domestic/item/{symbol}/minute15"
+                data = await fetch_json_safe(client, nv_url, headers=MOBILE_HEADERS)
+                if isinstance(data, list) and data:
+                    for row in data[-180:]:
+                        dt_raw = str(row.get("localDateTime") or row.get("localDate", ""))
+                        if len(dt_raw) == 14:
+                            fmt = "%Y%m%d%H%M%S"
+                        elif len(dt_raw) == 12:
+                            fmt = "%Y%m%d%H%M"
+                        elif len(dt_raw) == 8:
+                            fmt = "%Y%m%d"
                         else:
-                            buckets[b_key]["high"] = max(buckets[b_key]["high"], p["high"])
-                            buckets[b_key]["low"] = min(buckets[b_key]["low"], p["low"])
-                            buckets[b_key]["close"] = p["close"]
-                            buckets[b_key]["volume"] += p["volume"]
-                    candles = list(buckets.values())[-180:]
-                else:
-                    candles = parsed[-180:]
-            except Exception:
-                candles = []
+                            continue
+                        try:
+                            c_val = row.get("currentPrice") if row.get("currentPrice") is not None else row.get("closePrice")
+                            if c_val is None:
+                                continue
+                            ts = int(datetime.strptime(dt_raw, fmt).replace(tzinfo=KST).timestamp()) + 9 * 3600
+                            vol = float(row.get("accumulatedTradingVolume") or row.get("tradingVolume") or 0)
+                            candles.append({
+                                "time": ts,
+                                "open": float(row.get("openPrice") or c_val),
+                                "high": float(row.get("highPrice") or c_val),
+                                "low": float(row.get("lowPrice") or c_val),
+                                "close": float(c_val),
+                                "volume": vol,
+                            })
+                        except Exception:
+                            continue
+
+            # 2) Naver fchart XML (supports 8/12/14-digit timestamps for 1m/15m/day)
+            if not candles:
+                is_minute = timeframe in ("1m", "15m")
+                tf = "minute" if is_minute else "day"
+                count = 180 if timeframe == "day" else 300
+                url = f"https://fchart.stock.naver.com/sise.nhn?symbol={symbol}&timeframe={tf}&count={count}&requestType=0"
+                try:
+                    resp = await client.get(url, headers=HEADERS, timeout=8.0)
+                    soup = BeautifulSoup(resp.content.decode("euc-kr", errors="replace"), "html.parser")
+                    parsed = []
+                    for it in soup.find_all("item"):
+                        parts = it.get("data", "").split("|")
+                        if len(parts) < 5 or parts[1] == "null" or parts[4] == "null":
+                            continue
+                        dt_str, o, h, l, c = parts[:5]
+                        v = float(parts[5]) if len(parts) > 5 and parts[5] not in ("", "null") else 0.0
+                        if is_minute and len(dt_str) == 14:
+                            fmt = "%Y%m%d%H%M%S"
+                        elif is_minute and len(dt_str) == 12:
+                            fmt = "%Y%m%d%H%M"
+                        elif len(dt_str) == 8:
+                            fmt = "%Y%m%d"
+                        else:
+                            continue
+                        ts = int(datetime.strptime(dt_str, fmt).replace(tzinfo=KST).timestamp()) + 9 * 3600
+                        parsed.append({
+                            "time": ts, "open": float(o), "high": float(h), "low": float(l), "close": float(c), "volume": v,
+                        })
+
+                    if timeframe == "15m" and len(parsed) > 15:
+                        buckets = {}
+                        for p in parsed:
+                            b_key = (p["time"] // 900) * 900
+                            if b_key not in buckets:
+                                buckets[b_key] = {**p, "time": b_key}
+                            else:
+                                buckets[b_key]["high"] = max(buckets[b_key]["high"], p["high"])
+                                buckets[b_key]["low"] = min(buckets[b_key]["low"], p["low"])
+                                buckets[b_key]["close"] = p["close"]
+                                buckets[b_key]["volume"] += p["volume"]
+                        candles = list(buckets.values())[-180:]
+                    else:
+                        candles = parsed[-180:]
+                except Exception:
+                    candles = []
+
+            # 3) Yahoo Finance v8 fallback (.KS for KOSPI/ETF, .KQ for KOSDAQ)
+            if not candles:
+                for suffix in (".KS", ".KQ"):
+                    candles = await fetch_yahoo_candles(client, f"{symbol}{suffix}", timeframe)
+                    if candles:
+                        break
 
         elif category == "crypto":
             ep = "minutes/1" if timeframe == "1m" else ("minutes/15" if timeframe == "15m" else "days")
