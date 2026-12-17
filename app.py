@@ -250,6 +250,39 @@ def load_json(path: Path, default):
         return default
 
 
+def load_json_strict(path: Path, default):
+    """쓰기(Read-Modify-Write) 전용: Supabase 조회 실패 시 빈 값으로 덮어쓰지 않도록 예외 발생."""
+    if is_supabase_configured():
+        key = _supabase_key_for_path(path)
+        url = f"{SUPABASE_URL}/rest/v1/{SUPABASE_TABLE}?key=eq.{urllib.parse.quote(key, safe='')}&select=value"
+        try:
+            resp = httpx.get(url, headers=_supabase_headers(), timeout=8.0)
+        except Exception as e:
+            print(f"[Supabase load_json_strict 네트워크 오류: {key}] {e}")
+            raise HTTPException(status_code=503, detail=f"클라우드 DB({key}) 연결이 일시적으로 불안정합니다. 데이터 보호를 위해 저장을 중단했습니다.")
+        if resp.status_code != 200:
+            print(f"[Supabase load_json_strict 실패: {key}] HTTP {resp.status_code}")
+            raise HTTPException(status_code=503, detail=f"클라우드 DB({key}) 조회 실패 (HTTP {resp.status_code}). 데이터 보호를 위해 저장을 중단했습니다.")
+        rows = resp.json()
+        if isinstance(rows, list) and len(rows) > 0 and "value" in rows[0]:
+            val = rows[0]["value"]
+            _SUPABASE_CACHE[key] = (time.time(), val)
+            return val
+        if path.exists():
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                return default
+        return default
+
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
 def save_json(path: Path, data):
     try:
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1047,7 +1080,7 @@ def _load_user_list(path: Path, username: str) -> list:
 
 
 def _save_user_list(path: Path, username: str, items: list):
-    store = load_json(path, {})
+    store = load_json_strict(path, {})
     if not isinstance(store, dict):
         store = {}
     store[username] = items
@@ -1198,7 +1231,8 @@ async def get_holdings(session=Depends(get_current_user)):
 @app.post("/api/holdings")
 async def add_or_update_holding(item: HoldingItem, session=Depends(get_current_user)):
     ukey = _current_user_key(session)
-    items = _load_user_list(HOLDINGS_FILE, ukey)
+    raw_store = load_json_strict(HOLDINGS_FILE, {})
+    items = raw_store.get(ukey, []) if isinstance(raw_store, dict) else (raw_store if isinstance(raw_store, list) else [])
     data = item.model_dump()
     updated = False
     for i, existing in enumerate(items):
@@ -1216,7 +1250,9 @@ async def add_or_update_holding(item: HoldingItem, session=Depends(get_current_u
 async def delete_holding(code: str, session=Depends(get_current_user)):
     ukey = _current_user_key(session)
     decoded = urllib.parse.unquote(code)
-    items = [x for x in _load_user_list(HOLDINGS_FILE, ukey) if x.get("code") != decoded]
+    raw_store = load_json_strict(HOLDINGS_FILE, {})
+    existing = raw_store.get(ukey, []) if isinstance(raw_store, dict) else (raw_store if isinstance(raw_store, list) else [])
+    items = [x for x in existing if x.get("code") != decoded]
     _save_user_list(HOLDINGS_FILE, ukey, items)
     return {"ok": True, "storage": _storage_mode()}
 
