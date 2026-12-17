@@ -1148,7 +1148,8 @@ async def get_user_watchlist(session=Depends(get_current_user)):
 @app.post("/api/watchlist")
 async def add_or_update_watchlist(item: WatchlistItem, session=Depends(get_current_user)):
     ukey = _current_user_key(session)
-    items = _load_user_list(WATCHLISTS_FILE, ukey)
+    raw_store = load_json_strict(WATCHLISTS_FILE, {})
+    items = raw_store.get(ukey, []) if isinstance(raw_store, dict) else (raw_store if isinstance(raw_store, list) else [])
     data = item.model_dump()
     updated = False
     for i, existing in enumerate(items):
@@ -1167,8 +1168,10 @@ async def delete_watchlist_item(category: str, symbol: str, session=Depends(get_
     ukey = _current_user_key(session)
     cat_dec = urllib.parse.unquote(category)
     sym_dec = urllib.parse.unquote(symbol)
+    raw_store = load_json_strict(WATCHLISTS_FILE, {})
+    existing = raw_store.get(ukey, []) if isinstance(raw_store, dict) else (raw_store if isinstance(raw_store, list) else [])
     items = [
-        x for x in _load_user_list(WATCHLISTS_FILE, ukey)
+        x for x in existing
         if not (x.get("category") == cat_dec and x.get("symbol") == sym_dec)
     ]
     _save_user_list(WATCHLISTS_FILE, ukey, items)

@@ -391,7 +391,7 @@
         </div>
         <div>
           <label class="block text-[10px] text-slate-400 mb-1">2) 국내 주식 종목명 또는 코드 검색</label>
-          <input id="watchSearchInput" type="text" oninput="searchWatchStockDebounce()" placeholder="예: SK하이닉스 또는 000660"
+          <input id="watchSearchInput" type="text" oninput="searchWatchStockDebounce()" onkeydown="handleWatchSearchKey(event)" placeholder="예: SK하이닉스 또는 000660"
             class="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-amber-500" />
           <div id="watchSearchResults" class="mt-1.5 bg-slate-800 rounded-lg divide-y divide-slate-700 max-h-40 overflow-y-auto"></div>
         </div>
@@ -1153,35 +1153,103 @@
       }
     }
 
+    let _watchSearchAbortCtrl = null;
+    let _lastWatchSearchItems = [];
+
+    function renderWatchSearchDropdown(items) {
+      _lastWatchSearchItems = Array.isArray(items) ? items : [];
+      const el = document.getElementById("watchSearchResults");
+      if (!el) return;
+      if (!_lastWatchSearchItems.length) {
+        el.innerHTML = `<div class="px-3 py-2 text-xs text-slate-500">일치하는 종목이 없습니다.</div>`;
+        return;
+      }
+      el.innerHTML = _lastWatchSearchItems.map(it => {
+        const added = isWatched("stock", it.code);
+        return `<div onclick="addWatchItemFromModal('stock', '${esc(it.code)}', '${esc(it.name)}')" class="px-3 py-2.5 text-xs hover:bg-slate-700 cursor-pointer flex items-center justify-between">
+          <div><span class="font-semibold text-white">${esc(it.name)}</span><span class="text-slate-400 ml-1.5">${esc(it.code)} · ${esc(it.market)}</span></div>
+          <span class="text-[11px] font-bold ${added ? 'text-emerald-400' : 'text-amber-400'}">${added ? '등록됨' : '+ 추가'}</span>
+        </div>`;
+      }).join("");
+    }
+
+    function handleWatchSearchKey(e) {
+      if (e.key === "Enter" && _lastWatchSearchItems.length > 0) {
+        e.preventDefault();
+        const top = _lastWatchSearchItems[0];
+        addWatchItemFromModal("stock", top.code, top.name);
+      }
+    }
+
     function searchWatchStockDebounce() {
+      const q = document.getElementById("watchSearchInput").value.trim();
+      const el = document.getElementById("watchSearchResults");
       clearTimeout(watchSearchTimer);
+      if (_watchSearchAbortCtrl) { _watchSearchAbortCtrl.abort(); _watchSearchAbortCtrl = null; }
+      if (!q) {
+        _lastWatchSearchItems = [];
+        if (el) el.innerHTML = "";
+        return;
+      }
+      // 1) 1글자 입력 즉시 로컬/캐시 결과 표시 (0ms)
+      const cacheKey = q.toLowerCase();
+      const localHits = _searchClientCache.get(cacheKey) || matchLocalStockIndex(q);
+      if (localHits.length) renderWatchSearchDropdown(localHits);
+
+      // 2) 빠른 디바운스(120ms) + AbortController로 서버 실시간 검색 병합
       watchSearchTimer = setTimeout(async () => {
-        const q = document.getElementById("watchSearchInput").value.trim();
-        if (!q) return;
-        const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`, { headers: authHeaders() });
-        const data = await res.json();
-        document.getElementById("watchSearchResults").innerHTML = data.items.map(it => {
-          const added = isWatched("stock", it.code);
-          return `<div onclick="addWatchItemFromModal('stock', '${esc(it.code)}', '${esc(it.name)}')" class="px-3 py-2.5 text-xs hover:bg-slate-700 cursor-pointer flex items-center justify-between">
-            <div><span class="font-semibold text-white">${esc(it.name)}</span><span class="text-slate-400 ml-1.5">${esc(it.code)} · ${esc(it.market)}</span></div>
-            <span class="text-[11px] font-bold ${added ? 'text-emerald-400' : 'text-amber-400'}">${added ? '등록됨' : '+ 추가'}</span>
-          </div>`;
-        }).join("");
-      }, 250);
+        const ctrl = new AbortController();
+        _watchSearchAbortCtrl = ctrl;
+        try {
+          const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`, {
+            headers: authHeaders(),
+            signal: ctrl.signal
+          });
+          if (!res.ok) return;
+          const data = await res.json();
+          const remoteItems = Array.isArray(data.items) ? data.items : [];
+          const merged = [];
+          const seen = new Set();
+          for (const it of [...remoteItems, ...matchLocalStockIndex(q)]) {
+            if (it && it.code && !seen.has(it.code)) {
+              seen.add(it.code);
+              merged.push(it);
+            }
+          }
+          if (merged.length) _searchClientCache.set(cacheKey, merged.slice(0, 15));
+          if (document.getElementById("watchSearchInput").value.trim().toLowerCase() === cacheKey) {
+            renderWatchSearchDropdown(merged.slice(0, 15));
+          }
+        } catch (e) {
+          if (e.name !== "AbortError" && localHits.length) renderWatchSearchDropdown(localHits);
+        }
+      }, 120);
     }
 
     async function addWatchItemFromModal(category, symbol, name) {
       const memo = document.getElementById("watchMemoInput").value.trim();
-      const res = await fetch("/api/watchlist", {
-        method: "POST", headers: authHeaders(),
-        body: JSON.stringify({ category, symbol, name, memo })
-      });
-      if (res.ok) {
+      try {
+        const res = await fetch("/api/watchlist", {
+          method: "POST", headers: authHeaders(),
+          body: JSON.stringify({ category, symbol, name, memo })
+        });
+        if (!res.ok) {
+          let errMsg = `관심종목 저장에 실패했습니다 (HTTP ${res.status}). 잠시 후 다시 시도해 주세요.`;
+          try {
+            const errData = await res.json();
+            if (errData && errData.detail) errMsg = errData.detail;
+          } catch (_) {}
+          alert(errMsg);
+          return;
+        }
         watchlist = (await res.json()).items || [];
         saveBackup("wl", watchlist);
         await refreshWatchQuotes();
         updateWatchCountBadge();
         runFibWatchMonitor();
+      } catch (e) {
+        alert("네트워크 오류로 관심종목을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.");
+        return;
       }
       toggleWatchAddModal(false);
     }
@@ -1189,14 +1257,25 @@
     async function editWatchMemo(category, symbol, name, currentMemo) {
       const nextMemo = prompt(`[${name}] 관심종목 메모를 입력하세요:`, currentMemo || "");
       if (nextMemo === null) return;
-      const res = await fetch("/api/watchlist", {
-        method: "POST", headers: authHeaders(),
-        body: JSON.stringify({ category, symbol, name, memo: nextMemo.trim() })
-      });
-      if (res.ok) {
+      try {
+        const res = await fetch("/api/watchlist", {
+          method: "POST", headers: authHeaders(),
+          body: JSON.stringify({ category, symbol, name, memo: nextMemo.trim() })
+        });
+        if (!res.ok) {
+          let errMsg = `메모 저장에 실패했습니다 (HTTP ${res.status}).`;
+          try {
+            const errData = await res.json();
+            if (errData && errData.detail) errMsg = errData.detail;
+          } catch (_) {}
+          alert(errMsg);
+          return;
+        }
         watchlist = (await res.json()).items || [];
         saveBackup("wl", watchlist);
         renderWatchlistFull();
+      } catch (e) {
+        alert("네트워크 오류로 메모를 저장하지 못했습니다.");
       }
     }
 
