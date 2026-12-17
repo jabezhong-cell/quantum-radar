@@ -1397,33 +1397,132 @@
       renderRankList(tab);
     }
 
-    async function refreshDashboard() {
-      if (!token) return;
-      try {
-        const res = await fetch("/api/dashboard", { headers: authHeaders() });
-        if (res.status === 401) return logout();
-        appData = await res.json();
-        document.getElementById("updateClock").innerText = `갱신 ${appData.today.updated_at}`;
+    let _dashInFlight = false;
+
+    function isValidQuotePrice(priceVal) {
+      if (priceVal === null || priceVal === undefined) return false;
+      const s = String(priceVal).trim().replace(/,/g, "");
+      if (!s || s === "-") return false;
+      const n = Number(s);
+      return Number.isFinite(n) && n > 0;
+    }
+
+    function mergeQuoteList(prevList, nextList) {
+      const prevArr = Array.isArray(prevList) ? prevList : [];
+      const nextArr = Array.isArray(nextList) ? nextList : [];
+      if (nextArr.length === 0 && prevArr.length > 0) return prevArr;
+      const prevMap = new Map(prevArr.map(it => [it.symbol, it]));
+      return nextArr.map(it => {
+        if (!it || !it.symbol) return it;
+        if (isValidQuotePrice(it.price)) return it;
+        const old = prevMap.get(it.symbol);
+        return old ? { ...old, stale: true } : it;
+      });
+    }
+
+    function mergeRankSection(prevSec, nextSec) {
+      if (!nextSec || typeof nextSec !== "object") return prevSec || {};
+      const merged = { ...(prevSec || {}), ...nextSec };
+      for (const mkt of ["kospi", "kosdaq"]) {
+        const pMkt = (prevSec && prevSec[mkt]) || {};
+        const nMkt = nextSec[mkt] || {};
+        const mOut = { ...pMkt, ...nMkt };
+        for (const tp of ["gainers", "volume", "value"]) {
+          const nArr = Array.isArray(nMkt[tp]) ? nMkt[tp] : [];
+          const pArr = Array.isArray(pMkt[tp]) ? pMkt[tp] : [];
+          mOut[tp] = (nArr.length === 0 && pArr.length > 0) ? pArr : nArr;
+        }
+        merged[mkt] = mOut;
+      }
+      return merged;
+    }
+
+    function mergeDashboardSnapshot(prev, next) {
+      if (!prev) return next;
+      if (!next || typeof next !== "object") return prev;
+      const prevIdx = prev.indices || {};
+      const nextIdx = next.indices || {};
+      return {
+        ...prev,
+        ...next,
+        session: next.session || prev.session,
+        yesterday_date: next.yesterday_date || prev.yesterday_date,
+        today: mergeRankSection(prev.today, next.today),
+        yesterday: mergeRankSection(prev.yesterday, next.yesterday),
+        indices: {
+          ...prevIdx,
+          ...nextIdx,
+          global: mergeQuoteList(prevIdx.global, nextIdx.global),
+          domestic: mergeQuoteList(prevIdx.domestic, nextIdx.domestic),
+        },
+      };
+    }
+
+    function renderMiniBar(gList) {
+      const miniEl = document.getElementById("nightMiniBar");
+      if (!miniEl) return;
+      const miniItems = [gList[0], gList[1], gList[5]].filter(Boolean);
+      const nextKey = miniItems.map(it => it.symbol).join("|");
+      if (miniEl.dataset.keys === nextKey && miniEl.children.length === miniItems.length) {
+        miniItems.forEach((it, idx) => {
+          const card = miniEl.children[idx];
+          const cls = it.rate > 0 ? "up" : it.rate < 0 ? "down" : "flat";
+          const valEl = card.querySelector("[data-mini-val]");
+          if (valEl) {
+            valEl.className = `font-bold ${cls}`;
+            valEl.textContent = `${it.price} (${it.rate > 0 ? "+" : ""}${it.rate}%)`;
+          }
+          card.setAttribute("onclick", `openChart('${esc(it.category)}', '${esc(it.symbol)}', '${esc(it.name)}', '${esc(it.price)}')`);
+        });
+        return;
+      }
+      miniEl.dataset.keys = nextKey;
+      miniEl.innerHTML = miniItems.map(it => {
+        const cls = it.rate > 0 ? "up" : it.rate < 0 ? "down" : "flat";
+        return `<div data-mini-sym="${esc(it.symbol)}" onclick="openChart('${esc(it.category)}', '${esc(it.symbol)}', '${esc(it.name)}', '${esc(it.price)}')" class="bg-slate-950/60 rounded-lg py-1 px-1.5 cursor-pointer">
+          <div class="text-slate-400 truncate">${esc(it.name.replace("미국 ", "").replace(" (BTC)", ""))}</div>
+          <div data-mini-val class="font-bold ${cls}">${esc(it.price)} (${it.rate > 0 ? "+" : ""}${it.rate}%)</div>
+        </div>`;
+      }).join("");
+    }
+
+    function commitDashboardSnapshot(snapshot) {
+      appData = snapshot;
+      const updateClock = document.getElementById("updateClock");
+      if (updateClock && appData.today?.updated_at) updateClock.innerText = `갱신 ${appData.today.updated_at}`;
+      if (appData.session) {
         document.getElementById("sessionBadge").innerText = appData.session.badge;
         document.getElementById("sessionPhase").innerText = appData.session.phase;
         document.getElementById("sessionDesc").innerText = appData.session.desc;
+      }
+      if (appData.yesterday_date) {
         document.getElementById("yesterdayDateLabel").innerText = `기준일: ${appData.yesterday_date}`;
+      }
+      renderMiniBar(appData.indices?.global || []);
+      renderIndices();
+      renderRankList("today");
+      renderRankList("yesterday");
+      renderWatchlistFull();
+    }
 
-        const gList = appData.indices.global || [];
-        const miniItems = [gList[0], gList[1], gList[5]].filter(Boolean);
-        document.getElementById("nightMiniBar").innerHTML = miniItems.map(it => {
-          const cls = it.rate > 0 ? "up" : it.rate < 0 ? "down" : "flat";
-          return `<div onclick="openChart('${esc(it.category)}', '${esc(it.symbol)}', '${esc(it.name)}', '${esc(it.price)}')" class="bg-slate-950/60 rounded-lg py-1 px-1.5 cursor-pointer">
-            <div class="text-slate-400 truncate">${esc(it.name.replace("미국 ", "").replace(" (BTC)", ""))}</div>
-            <div class="font-bold ${cls}">${esc(it.price)} (${it.rate > 0 ? "+" : ""}${it.rate}%)</div>
-          </div>`;
-        }).join("");
-
-        renderRankList("today");
-        renderRankList("yesterday");
-        renderIndices();
-        renderWatchlistFull();
-      } catch (e) {}
+    async function refreshDashboard() {
+      if (!token || _dashInFlight) return;
+      _dashInFlight = true;
+      try {
+        const res = await fetch("/api/dashboard", { headers: authHeaders() });
+        if (res.status === 401) return logout();
+        if (!res.ok) return;
+        const incoming = await res.json();
+        const nextSnapshot = mergeDashboardSnapshot(appData, incoming);
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => commitDashboardSnapshot(nextSnapshot));
+        } else {
+          commitDashboardSnapshot(nextSnapshot);
+        }
+      } catch (e) {
+      } finally {
+        _dashInFlight = false;
+      }
     }
 
     function toggleShowAllRank(tab) {
@@ -1437,9 +1536,12 @@
       const allItems = (appData[tab]?.[market]?.[type]) || [];
       const container = document.getElementById(`list-${tab}`);
       if (!allItems.length) {
-        container.innerHTML = `<div class="text-center text-xs text-slate-500 py-8">데이터를 불러오는 중이거나 장 집계 전입니다.</div>`;
+        if (!container.dataset.hasRows) {
+          container.innerHTML = `<div class="text-center text-xs text-slate-500 py-8">데이터를 불러오는 중이거나 장 집계 전입니다.</div>`;
+        }
         return;
       }
+      container.dataset.hasRows = "1";
       const visibleItems = showAll ? allItems.slice(0, 20) : allItems.slice(0, 10);
       const rowsHtml = visibleItems.map(item => {
         const cls = item.rate > 0 ? "up" : item.rate < 0 ? "down" : "flat";
@@ -1574,14 +1676,80 @@
             </div>
           </div>`;
       };
+      const patchOrRenderGrid = (gridEl, items, emptyHtml) => {
+        if (!gridEl) return;
+        const editFlag = isEditingIndices ? "1" : "0";
+        const keySig = `${editFlag}::${items.map(it => `${it.symbol}:${it.removable ? 1 : 0}`).join("|")}`;
+        if (!items.length) {
+          gridEl.dataset.sig = keySig;
+          gridEl.innerHTML = emptyHtml;
+          return;
+        }
+        if (gridEl.dataset.sig === keySig && gridEl.children.length === items.length) {
+          items.forEach((it, idx) => {
+            const card = gridEl.children[idx];
+            const cls = it.rate > 0 ? "up" : it.rate < 0 ? "down" : "flat";
+            const badgeCls = it.rate > 0 ? "bg-up" : it.rate < 0 ? "bg-down" : "bg-slate-800 text-slate-400";
+            const priceEl = card.querySelector("[data-idx-price]");
+            const unitEl = card.querySelector("[data-idx-unit]");
+            const chgEl = card.querySelector("[data-idx-change]");
+            const rateEl = card.querySelector("[data-idx-rate]");
+            const starEl = card.querySelector("[data-idx-star]");
+            if (priceEl) { priceEl.className = `text-base font-bold ${cls}`; priceEl.childNodes[0].textContent = `${it.price} `; }
+            if (unitEl) { unitEl.textContent = it.unit; }
+            if (chgEl) { chgEl.className = `text-[11px] ${cls}`; chgEl.textContent = it.change; }
+            if (rateEl) { rateEl.className = `text-[11px] font-semibold px-1.5 py-0.5 rounded ${badgeCls}`; rateEl.textContent = `${it.rate > 0 ? "+" : ""}${it.rate}%`; }
+            if (starEl) { starEl.textContent = isWatched(it.category, it.symbol) ? "★" : "☆"; }
+            if (!isEditingIndices) {
+              card.setAttribute("onclick", `openChart('${esc(it.category)}', '${esc(it.symbol)}', '${esc(it.name)}', '${esc(it.price)} ${esc(it.unit)}')`);
+            }
+          });
+          return;
+        }
+        gridEl.dataset.sig = keySig;
+        gridEl.innerHTML = items.map(it => {
+          const cls = it.rate > 0 ? "up" : it.rate < 0 ? "down" : "flat";
+          const badgeCls = it.rate > 0 ? "bg-up" : it.rate < 0 ? "bg-down" : "bg-slate-800 text-slate-400";
+          const star = isWatched(it.category, it.symbol) ? "★" : "☆";
+          const actionBtn = it.removable
+            ? `<button onclick="removeCustomIndex(event, '${esc(it.symbol)}')" title="삭제" class="text-[11px] font-bold px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 border border-red-500/40 hover:bg-red-500/30">✕</button>`
+            : (isEditingIndices
+                ? `<button onclick="hideDefaultIndex(event, '${esc(it.symbol)}')" title="숨기기" class="text-[11px] font-bold px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 border border-red-500/40 hover:bg-red-500/30">✕</button>`
+                : "");
+          const cardBorder = isEditingIndices
+            ? "border-dashed border-red-500/50"
+            : "border-slate-800 hover:border-indigo-500/50";
+          return `
+            <div data-sym="${esc(it.symbol)}" onclick="${isEditingIndices ? "" : `openChart('${esc(it.category)}', '${esc(it.symbol)}', '${esc(it.name)}', '${esc(it.price)} ${esc(it.unit)}')`}"
+              class="bg-slate-900 border ${cardBorder} rounded-xl p-3 ${isEditingIndices ? "" : "cursor-pointer"}">
+              <div class="flex items-center justify-between gap-1 mb-1">
+                <span class="text-xs font-semibold text-slate-300 truncate">${esc(it.name)}</span>
+                <div class="flex items-center gap-1 shrink-0">
+                  ${isEditingIndices ? "" : `<button data-idx-star onclick="toggleWatchlist(event, '${esc(it.category)}', '${esc(it.symbol)}', '${esc(it.name)}')" class="text-sm text-amber-400">${star}</button>`}
+                  ${actionBtn}
+                </div>
+              </div>
+              <div data-idx-price class="text-base font-bold ${cls}">${esc(it.price)} <span data-idx-unit class="text-[10px] font-normal text-slate-500">${esc(it.unit)}</span></div>
+              <div class="mt-1 flex items-center justify-between">
+                <span data-idx-change class="text-[11px] ${cls}">${esc(it.change)}</span>
+                <span data-idx-rate class="text-[11px] font-semibold px-1.5 py-0.5 rounded ${badgeCls}">${it.rate > 0 ? "+" : ""}${it.rate}%</span>
+              </div>
+            </div>`;
+        }).join("");
+      };
+
       const visibleGlobal = (appData.indices.global || []).filter(it => it.removable || !hidden.includes(it.symbol));
       const visibleDomestic = (appData.indices.domestic || []).filter(it => it.removable || !hidden.includes(it.symbol));
-      document.getElementById("globalIndicesGrid").innerHTML = visibleGlobal.length
-        ? visibleGlobal.map(makeCard).join("")
-        : `<div class="col-span-2 text-center text-[11px] text-slate-500 py-4 bg-slate-900/40 rounded-xl border border-slate-800/60">표시할 글로벌 항목이 없습니다. <b>+ 항목 추가</b> 또는 <b>기본 항목 복원</b>을 누르세요.</div>`;
-      document.getElementById("domesticIndicesGrid").innerHTML = visibleDomestic.length
-        ? visibleDomestic.map(makeCard).join("")
-        : `<div class="col-span-2 text-center text-[11px] text-slate-500 py-4 bg-slate-900/40 rounded-xl border border-slate-800/60">표시할 국내 지수가 없습니다. <b>기본 항목 복원</b>을 누르세요.</div>`;
+      patchOrRenderGrid(
+        document.getElementById("globalIndicesGrid"),
+        visibleGlobal,
+        `<div class="col-span-2 text-center text-[11px] text-slate-500 py-4 bg-slate-900/40 rounded-xl border border-slate-800/60">표시할 글로벌 항목이 없습니다. <b>+ 항목 추가</b> 또는 <b>기본 항목 복원</b>을 누르세요.</div>`
+      );
+      patchOrRenderGrid(
+        document.getElementById("domesticIndicesGrid"),
+        visibleDomestic,
+        `<div class="col-span-2 text-center text-[11px] text-slate-500 py-4 bg-slate-900/40 rounded-xl border border-slate-800/60">표시할 국내 지수가 없습니다. <b>기본 항목 복원</b>을 누르세요.</div>`
+      );
     }
 
     // 보유종목 (신규 등록 / 수량·단가 수정 / 추가 매수 추매)

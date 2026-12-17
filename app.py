@@ -101,6 +101,35 @@ CACHE = {
     "indices": {"ts": 0, "data": None},
     "econ": {"ts": 0, "data": None},
 }
+_LAST_VALID_INDEX_QUOTES: dict[str, dict] = {}
+
+
+def _is_valid_quote_price(price_val) -> bool:
+    if price_val is None:
+        return False
+    s = str(price_val).strip().replace(",", "")
+    if not s or s == "-":
+        return False
+    try:
+        v = float(s)
+        return v > 0
+    except ValueError:
+        return False
+
+
+def _preserve_last_valid_quote(item: dict) -> dict:
+    sym = item.get("symbol", "")
+    if not sym:
+        return item
+    if _is_valid_quote_price(item.get("price")):
+        _LAST_VALID_INDEX_QUOTES[sym] = dict(item)
+        return item
+    prev = _LAST_VALID_INDEX_QUOTES.get(sym)
+    if prev:
+        fallback = dict(prev)
+        fallback["stale"] = True
+        return fallback
+    return item
 
 
 
@@ -666,26 +695,27 @@ async def get_global_and_domestic_indices() -> dict:
         btc_item["rate"] = round(float(b.get("signed_change_rate", 0)) * 100, 2)
 
     global_list = [
-        q_sp500,
-        q_ndx100,
-        q_dow,
-        q_oil,
-        q_gold,
-        btc_item,
+        _preserve_last_valid_quote(q_sp500),
+        _preserve_last_valid_quote(q_ndx100),
+        _preserve_last_valid_quote(q_dow),
+        _preserve_last_valid_quote(q_oil),
+        _preserve_last_valid_quote(q_gold),
+        _preserve_last_valid_quote(btc_item),
     ]
 
     domestic_list = [
-        parse_naver_basic(r_kospi, "코스피 (KOSPI)", "KOSPI", "kr_index", "pt"),
-        parse_naver_basic(r_kpi200, "코스피 200", "KPI200", "kr_index", "pt"),
-        parse_naver_basic(r_kosdaq, "코스닥 (KOSDAQ)", "KOSDAQ", "kr_index", "pt"),
-        parse_naver_basic(r_ksq150, "코스닥 150", "KSQ150", "kr_index", "pt"),
+        _preserve_last_valid_quote(parse_naver_basic(r_kospi, "코스피 (KOSPI)", "KOSPI", "kr_index", "pt")),
+        _preserve_last_valid_quote(parse_naver_basic(r_kpi200, "코스피 200", "KPI200", "kr_index", "pt")),
+        _preserve_last_valid_quote(parse_naver_basic(r_kosdaq, "코스닥 (KOSDAQ)", "KOSDAQ", "kr_index", "pt")),
+        _preserve_last_valid_quote(parse_naver_basic(r_ksq150, "코스닥 150", "KSQ150", "kr_index", "pt")),
     ]
 
     for meta, quote in zip(custom_items, r_customs):
+        safe_q = _preserve_last_valid_quote(quote)
         if meta.get("group") == "domestic":
-            domestic_list.append(quote)
+            domestic_list.append(safe_q)
         else:
-            global_list.append(quote)
+            global_list.append(safe_q)
 
     payload = {
         "updated_at": now_kst().strftime("%H:%M:%S"),
