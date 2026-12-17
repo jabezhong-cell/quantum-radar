@@ -13,6 +13,14 @@
     html, body { overflow-x: hidden; }
     body { background-color: #0b1120; color: #f1f5f9; font-family: -apple-system, BlinkMacSystemFont, "Malgun Gothic", sans-serif; -webkit-tap-highlight-color: transparent; padding: 0.3cm 0.3cm calc(5.5rem + 0.3cm) 0.3cm; box-sizing: border-box; }
     #violetFrameOverlay { position: fixed; inset: 0; border: 0.3cm solid #8b5cf6; pointer-events: none; z-index: 60; box-sizing: border-box; box-shadow: inset 0 0 12px rgba(139, 92, 246, 0.25); }
+    #chartModal.chart-fullscreen { align-items: stretch; justify-content: stretch; padding: 0.3cm; }
+    #chartModal.chart-fullscreen #chartSheet { max-width: 100%; width: 100%; height: 100%; border-radius: 0.75rem; border-top-width: 0; display: flex; flex-direction: column; padding-bottom: 0.75rem; }
+    #chartModal.chart-fullscreen #chartContainer { flex: 1 1 auto; height: auto !important; min-height: 220px; }
+    @media (orientation: landscape) and (max-height: 560px) {
+      #chartModal { align-items: stretch; justify-content: stretch; padding: 0.3cm; }
+      #chartSheet { max-width: 100% !important; width: 100%; height: 100%; border-radius: 0.75rem; border-top-width: 0; display: flex; flex-direction: column; padding: 0.5rem 0.75rem !important; }
+      #chartContainer { flex: 1 1 auto; height: auto !important; min-height: 150px; }
+    }
     .up { color: #f87171; }
     .down { color: #60a5fa; }
     .flat { color: #94a3b8; }
@@ -55,7 +63,12 @@
       </div>
       <div class="text-[11px] font-semibold text-indigo-400 tracking-wider mb-0.5">QUANTUM GYEOL NARA CO., LTD.</div>
       <h1 class="text-lg font-bold text-white mb-1">증시·지수 실시간 레이더</h1>
-      <p class="text-xs text-slate-400 mb-5">인가된 사용자만 접속 가능합니다 (승인 기간 내 기기 변경 가능)</p>
+      <p id="authSubtitle" class="text-xs text-slate-400 mb-4">인가된 사용자만 접속 가능합니다 (승인 기간 내 기기 변경 가능)</p>
+
+      <div id="userAuthTabs" class="grid grid-cols-2 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 mb-4 text-xs font-semibold">
+        <button id="tabBtnLogin" onclick="setUserAuthTab('login')" class="py-2 rounded-lg bg-indigo-600 text-white transition">로그인</button>
+        <button id="tabBtnRegister" onclick="setUserAuthTab('register')" class="py-2 rounded-lg text-slate-400 hover:text-white transition">회원가입 신청</button>
+      </div>
 
       <div id="userLoginForm" class="space-y-3">
         <input id="loginUser" type="text" placeholder="사용자 아이디"
@@ -68,6 +81,22 @@
         </button>
       </div>
 
+      <div id="userRegisterForm" class="space-y-2.5 hidden text-left">
+        <input id="regName" type="text" placeholder="이름 (필수)"
+          class="w-full bg-slate-800 border border-slate-700 rounded-xl px-4 py-2.5 text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 text-sm" />
+        <input id="regUser" type="text" placeholder="희망 아이디 (필수)"
+          class="w-full bg-slate-800 border border-slate-700 rounded-xl px-4 py-2.5 text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 text-sm" />
+        <input id="regPass" type="password" placeholder="희망 비밀번호 (필수)"
+          class="w-full bg-slate-800 border border-slate-700 rounded-xl px-4 py-2.5 text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 text-sm" />
+        <input id="regContact" type="text" placeholder="연락처 또는 이메일 (선택 · 승인 확인용)"
+          onkeydown="if(event.key==='Enter') submitUserRegister()"
+          class="w-full bg-slate-800 border border-slate-700 rounded-xl px-4 py-2.5 text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 text-sm" />
+        <button onclick="submitUserRegister()" class="w-full bg-violet-600 hover:bg-violet-500 active:scale-[0.98] transition text-white font-semibold py-3 rounded-xl text-sm">
+          회원가입 승인 요청하기
+        </button>
+        <div id="regResultMsg" class="hidden text-[11px] rounded-xl p-2.5 leading-relaxed"></div>
+      </div>
+
       <div id="adminLoginForm" class="space-y-3 hidden">
         <div class="text-xs font-bold text-amber-400 mb-1">마스터 관리자 전용 인증</div>
         <input id="adminPin" type="password" inputmode="numeric" placeholder="마스터 PIN 입력"
@@ -76,11 +105,12 @@
         <button onclick="submitAdminLogin()" class="w-full bg-amber-600 hover:bg-amber-500 text-white font-semibold py-3 rounded-xl text-sm">
           관리자 모드 진입
         </button>
+        <a href="/" class="block text-xs text-slate-400 hover:text-white pt-1">← 일반 사용자 화면으로 돌아가기</a>
       </div>
 
-      <div class="mt-4 pt-3 border-t border-slate-800 flex justify-between items-center text-xs">
-        <button id="toggleAuthBtn" onclick="toggleAuthMode()" class="text-slate-400 hover:text-white">마스터 관리자 로그인</button>
-        <span class="text-slate-500">Live v1.5</span>
+      <div class="mt-4 pt-3 border-t border-slate-800 flex justify-between items-center text-[11px]">
+        <span id="authFooterStatus" class="text-slate-400">보급형 · 승인제 운영</span>
+        <span class="text-slate-500">Live v1.6</span>
       </div>
 
       <div class="mt-3 text-[10px] text-slate-400 leading-relaxed text-left bg-slate-950 p-2.5 rounded-lg border border-slate-800/60">
@@ -275,6 +305,7 @@
         <div class="text-slate-400">• 아래 목록의 최근 접속 기기 ID는 참고용으로 기록되며, 필요 시 <b>[기기 초기화]</b>로 기록을 비울 수 있습니다.</div>
       </div>
 
+      <div id="adminNotifyBanner" class="mb-3 px-3 py-2 rounded-xl border border-slate-800 bg-slate-900/70 text-[11px] text-slate-400"></div>
       <div class="space-y-2" id="adminUserList"></div>
     </section>
 
@@ -453,21 +484,37 @@
 
   <!-- 차트 바텀시트 모달 -->
   <div id="chartModal" class="fixed inset-0 z-50 bg-black/80 hidden flex items-end justify-center">
-    <div class="w-full max-w-xl bg-slate-900 border-t border-slate-700 rounded-t-2xl p-3 pb-6">
-      <div class="flex items-center justify-between mb-2">
-        <div class="flex items-center gap-2 min-w-0 pr-2">
+    <div id="chartSheet" class="w-full max-w-xl bg-slate-900 border-t border-slate-700 rounded-t-2xl p-3 pb-6">
+      <div class="flex items-center justify-between mb-1.5 gap-2">
+        <div class="flex items-center gap-2 min-w-0 pr-1">
           <button onclick="toggleChartStar()" id="btnChartStar" class="text-lg text-amber-400 shrink-0">☆</button>
           <div class="min-w-0">
             <h3 id="chartTitle" class="text-sm font-bold text-white truncate">종목 차트</h3>
-            <span id="chartSub" class="text-[11px] text-slate-400"></span>
+            <span id="chartSub" class="text-[11px] text-slate-400 truncate block"></span>
           </div>
         </div>
-        <div class="flex items-center gap-1 shrink-0">
-          <button onclick="changeChartTf('1m')" id="tf-1m" class="px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-800 text-slate-300">1분봉</button>
-          <button onclick="changeChartTf('15m')" id="tf-15m" class="px-2 py-0.5 rounded text-[11px] font-semibold bg-indigo-600 text-white">15분봉</button>
-          <button onclick="changeChartTf('day')" id="tf-day" class="px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-800 text-slate-300">일봉</button>
-          <button onclick="closeChartModal()" class="ml-1 text-slate-400 hover:text-white text-base px-1">✕</button>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button onclick="toggleChartFullscreen()" id="btnChartExpand" class="px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-slate-700">확대</button>
+          <button onclick="closeChartModal()" class="text-slate-400 hover:text-white text-base px-1">✕</button>
         </div>
+      </div>
+
+      <div class="flex items-center justify-between gap-1.5 mb-2">
+        <div class="flex items-center gap-1 overflow-x-auto no-scrollbar py-0.5">
+          <button onclick="changeChartTf('1m')" id="tf-1m" class="px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-800 text-slate-300 shrink-0">1분</button>
+          <button onclick="changeChartTf('5m')" id="tf-5m" class="px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-800 text-slate-300 shrink-0">5분</button>
+          <button onclick="changeChartTf('15m')" id="tf-15m" class="px-2 py-0.5 rounded text-[11px] font-semibold bg-indigo-600 text-white shrink-0">15분</button>
+          <button onclick="changeChartTf('30m')" id="tf-30m" class="px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-800 text-slate-300 shrink-0">30분</button>
+          <button onclick="changeChartTf('60m')" id="tf-60m" class="px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-800 text-slate-300 shrink-0">60분</button>
+          <button onclick="changeChartTf('day')" id="tf-day" class="px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-800 text-slate-300 shrink-0">일봉</button>
+        </div>
+        <select id="chartCountSelect" onchange="changeChartCount(this.value)" title="봉 개수"
+          class="bg-slate-800 border border-slate-700 text-slate-200 text-[11px] font-semibold rounded px-1.5 py-0.5 shrink-0 focus:outline-none">
+          <option value="180" selected>180봉</option>
+          <option value="300">300봉</option>
+          <option value="500">500봉</option>
+          <option value="0">최대</option>
+        </select>
       </div>
 
       <div class="bg-slate-950/90 border border-slate-800 rounded-xl p-2 mb-2 text-[10px] space-y-1">
@@ -509,6 +556,7 @@
   </div>
 
   <script>
+    const isAdminRoute = window.location.pathname === "/admin-qg";
     let token = localStorage.getItem("auth_token") || "";
     let currentUsername = localStorage.getItem("auth_username") || "";
     let userName = localStorage.getItem("user_name") || "";
@@ -603,8 +651,8 @@
       today: { market: "kospi", type: "volume", showAll: false },
       yesterday: { market: "kospi", type: "volume", showAll: false },
       chart: {
-        category: "stock", symbol: "", name: "", sub: "", tf: "15m",
-        showMA: true, showFib: true, showVol: true, fibLookback: 0, candles: []
+        category: "stock", symbol: "", name: "", sub: "", tf: "15m", count: 180,
+        showMA: true, showFib: true, showVol: true, fibLookback: 0, fullscreen: false, candles: []
       }
     };
     let chartInstance = null;
@@ -642,8 +690,13 @@
           isAdmin = data.is_admin;
           localStorage.setItem("user_name", userName);
           localStorage.setItem("is_admin", isAdmin);
+          if (isAdminRoute && !isAdmin) {
+            showLoginScreen();
+            return;
+          }
           hideLoginScreen();
           initApp();
+          if (isAdminRoute && isAdmin) switchTab("admin");
         } else if (res.status === 401 || res.status === 403) {
           logout();
         } else {
@@ -656,17 +709,90 @@
       }
     }
 
-    function showLoginScreen() { document.getElementById("authScreen").classList.remove("hidden"); }
+    function applyAuthRouteUI() {
+      const tabs = document.getElementById("userAuthTabs");
+      const uForm = document.getElementById("userLoginForm");
+      const rForm = document.getElementById("userRegisterForm");
+      const aForm = document.getElementById("adminLoginForm");
+      const sub = document.getElementById("authSubtitle");
+      const footerStatus = document.getElementById("authFooterStatus");
+      if (isAdminRoute) {
+        tabs.classList.add("hidden");
+        uForm.classList.add("hidden");
+        rForm.classList.add("hidden");
+        aForm.classList.remove("hidden");
+        sub.innerText = "마스터 관리자 전용 경로 (/admin-qg)";
+        footerStatus.innerText = "관리자 인증 모드";
+      } else {
+        aForm.classList.add("hidden");
+        tabs.classList.remove("hidden");
+        sub.innerText = "인가된 사용자만 접속 가능합니다 (승인 기간 내 기기 변경 가능)";
+        footerStatus.innerText = "보급형 · 승인제 운영";
+        setUserAuthTab("login");
+      }
+    }
+
+    function setUserAuthTab(mode) {
+      if (isAdminRoute) return;
+      const isLogin = mode === "login";
+      document.getElementById("userLoginForm").classList.toggle("hidden", !isLogin);
+      document.getElementById("userRegisterForm").classList.toggle("hidden", isLogin);
+      document.getElementById("tabBtnLogin").className = isLogin
+        ? "py-2 rounded-lg bg-indigo-600 text-white transition"
+        : "py-2 rounded-lg text-slate-400 hover:text-white transition";
+      document.getElementById("tabBtnRegister").className = !isLogin
+        ? "py-2 rounded-lg bg-violet-600 text-white transition"
+        : "py-2 rounded-lg text-slate-400 hover:text-white transition";
+      if (!isLogin) {
+        const msgEl = document.getElementById("regResultMsg");
+        msgEl.classList.add("hidden");
+      }
+    }
+
+    function showLoginScreen() {
+      applyAuthRouteUI();
+      document.getElementById("authScreen").classList.remove("hidden");
+    }
     function hideLoginScreen() { document.getElementById("authScreen").classList.add("hidden"); }
 
-    function toggleAuthMode() {
-      const uForm = document.getElementById("userLoginForm");
-      const aForm = document.getElementById("adminLoginForm");
-      const btn = document.getElementById("toggleAuthBtn");
-      const isUser = !uForm.classList.contains("hidden");
-      uForm.classList.toggle("hidden", isUser);
-      aForm.classList.toggle("hidden", !isUser);
-      btn.innerText = isUser ? "사용자 로그인 화면으로" : "마스터 관리자 로그인";
+    async function submitUserRegister() {
+      unlockAudio();
+      const name = document.getElementById("regName").value.trim();
+      const username = document.getElementById("regUser").value.trim();
+      const password = document.getElementById("regPass").value.trim();
+      const contact = document.getElementById("regContact").value.trim();
+      const msgEl = document.getElementById("regResultMsg");
+      if (!name || !username || !password) {
+        msgEl.className = "text-[11px] rounded-xl p-2.5 leading-relaxed bg-red-500/15 border border-red-500/40 text-red-300";
+        msgEl.innerText = "이름, 희망 아이디, 희망 비밀번호를 모두 입력해 주세요.";
+        msgEl.classList.remove("hidden");
+        return;
+      }
+      try {
+        const res = await fetch("/api/auth/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, username, password, contact })
+        });
+        const data = await res.json();
+        if (res.ok) {
+          msgEl.className = "text-[11px] rounded-xl p-2.5 leading-relaxed bg-emerald-500/15 border border-emerald-500/40 text-emerald-300";
+          msgEl.innerText = data.message || "회원가입 신청이 완료되었습니다. 관리자 승인 후 로그인할 수 있습니다.";
+          msgEl.classList.remove("hidden");
+          document.getElementById("regName").value = "";
+          document.getElementById("regUser").value = "";
+          document.getElementById("regPass").value = "";
+          document.getElementById("regContact").value = "";
+        } else {
+          msgEl.className = "text-[11px] rounded-xl p-2.5 leading-relaxed bg-red-500/15 border border-red-500/40 text-red-300";
+          msgEl.innerText = data.detail || "회원가입 신청에 실패했습니다.";
+          msgEl.classList.remove("hidden");
+        }
+      } catch (e) {
+        msgEl.className = "text-[11px] rounded-xl p-2.5 leading-relaxed bg-red-500/15 border border-red-500/40 text-red-300";
+        msgEl.innerText = "서버 통신 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.";
+        msgEl.classList.remove("hidden");
+      }
     }
 
     async function submitUserLogin() {
@@ -709,6 +835,7 @@
         localStorage.setItem("is_admin", isAdmin);
         hideLoginScreen();
         initApp();
+        switchTab("admin");
       } else alert(data.detail || "인증 실패");
     }
 
@@ -1599,26 +1726,66 @@
     async function loadAdminUsers() {
       if (!isAdmin) return;
       try {
-        const res = await fetch("/api/admin/users", { headers: authHeaders() });
-        if (!res.ok) return;
-        const users = await res.json();
-        document.getElementById("adminUserList").innerHTML = users.map(u => `
-          <div class="bg-slate-900 border border-slate-800 rounded-xl p-3 text-xs">
+        const [usersRes, notifyRes] = await Promise.all([
+          fetch("/api/admin/users", { headers: authHeaders() }),
+          fetch("/api/admin/notification-status", { headers: authHeaders() }).catch(() => null),
+        ]);
+        const notifyBanner = document.getElementById("adminNotifyBanner");
+        if (notifyBanner && notifyRes && notifyRes.ok) {
+          const ns = await notifyRes.json();
+          notifyBanner.innerHTML = ns.smtp_configured
+            ? `📧 가입 신청 이메일 알림 <b class="text-emerald-300">활성화됨</b> (${esc(ns.notify_email)})`
+            : `📧 가입 신청 이메일 알림 <b class="text-amber-300">미설정</b> (환경변수 <code>SMTP_PASSWORD</code> 입력 시 ${esc(ns.notify_email)} 자동 발송)`;
+        }
+        if (!usersRes.ok) return;
+        const users = await usersRes.json();
+        document.getElementById("adminUserList").innerHTML = users.map(u => {
+          const isPending = u.status === "pending";
+          const statusBadge = isPending
+            ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-500/25 text-amber-300 border border-amber-400/50">승인 대기</span>`
+            : (u.is_active
+                ? `<span class="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300">사용승인</span>`
+                : `<span class="text-[10px] font-bold px-2 py-0.5 rounded bg-red-500/20 text-red-300">정지됨</span>`);
+          const cardCls = isPending
+            ? "bg-amber-500/5 border-2 border-amber-400/60"
+            : "bg-slate-900 border border-slate-800";
+          const actions = isPending
+            ? `<button onclick="approvePendingUser('${esc(u.username)}', '${esc(u.name)}', '${esc(u.expires_at)}')" class="px-3 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold">승인</button>
+               <button onclick="deleteUser('${esc(u.username)}')" class="px-3 py-1 rounded bg-red-600/25 hover:bg-red-600/40 text-red-300 border border-red-500/40 font-semibold ml-auto">거절(삭제)</button>`
+            : `<button onclick="openEditUserModal('${esc(u.username)}', '${esc(u.name)}', '${esc(u.expires_at)}', ${u.is_active})" class="px-2.5 py-1 rounded bg-slate-800 text-slate-200">권한/기간 수정</button>
+               <button onclick="resetUserDevice('${esc(u.username)}')" class="px-2.5 py-1 rounded bg-amber-600/20 text-amber-300 border border-amber-500/40">기기 초기화</button>
+               <button onclick="deleteUser('${esc(u.username)}')" class="px-2.5 py-1 rounded bg-red-600/20 text-red-300 ml-auto">삭제</button>`;
+          return `
+          <div class="${cardCls} rounded-xl p-3 text-xs">
             <div class="flex items-center justify-between mb-1.5">
               <div><span class="font-bold text-white text-sm">${esc(u.name)}</span> <span class="text-slate-400">(${esc(u.username)})</span></div>
-              <span class="text-[10px] font-bold px-2 py-0.5 rounded ${u.is_active ? 'bg-emerald-500/20 text-emerald-300' : 'bg-red-500/20 text-red-300'}">${u.is_active ? '사용승인' : '정지됨'}</span>
+              ${statusBadge}
             </div>
             <div class="text-[11px] text-slate-400 space-y-0.5 mb-2.5">
               <div>비밀번호: <b class="text-slate-200">${esc(u.password)}</b> · 만료일: <b class="text-slate-200">${esc(u.expires_at)}</b></div>
-              <div>최근 접속: ${u.device_id ? `<span class="text-emerald-300 font-semibold">기기 기록됨 (${esc(u.last_login_at)})</span>` : `<span class="text-slate-500">접속 이력 없음</span>`}</div>
+              ${u.contact ? `<div>연락처/이메일: <b class="text-indigo-300">${esc(u.contact)}</b></div>` : ""}
+              ${isPending && u.requested_at ? `<div>신청 일시: <span class="text-amber-300">${esc(u.requested_at)} KST</span></div>` : `<div>최근 접속: ${u.device_id ? `<span class="text-emerald-300 font-semibold">기기 기록됨 (${esc(u.last_login_at)})</span>` : `<span class="text-slate-500">접속 이력 없음</span>`}</div>`}
             </div>
             <div class="flex flex-wrap gap-1.5 pt-2 border-t border-slate-800/80">
-              <button onclick="openEditUserModal('${esc(u.username)}', '${esc(u.name)}', '${esc(u.expires_at)}', ${u.is_active})" class="px-2.5 py-1 rounded bg-slate-800 text-slate-200">권한/기간 수정</button>
-              <button onclick="resetUserDevice('${esc(u.username)}')" class="px-2.5 py-1 rounded bg-amber-600/20 text-amber-300 border border-amber-500/40">기기 초기화</button>
-              <button onclick="deleteUser('${esc(u.username)}')" class="px-2.5 py-1 rounded bg-red-600/20 text-red-300 ml-auto">삭제</button>
+              ${actions}
             </div>
-          </div>`).join("");
+          </div>`;
+        }).join("");
       } catch (e) {}
+    }
+
+    async function approvePendingUser(username, name, expires_at) {
+      if (!confirm(`[${name} (${username})] 사용자의 회원가입을 승인하시겠습니까?`)) return;
+      const res = await fetch("/api/admin/users/update", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ username, name, expires_at, is_active: true, status: "approved" })
+      });
+      if (res.ok) {
+        loadAdminUsers();
+      } else {
+        alert("승인 처리 중 오류가 발생했습니다.");
+      }
     }
 
     function openAddUserModal() {
@@ -1708,11 +1875,45 @@
 
     function changeChartTf(tf) {
       state.chart.tf = tf;
-      ["1m", "15m", "day"].forEach(t => {
-        document.getElementById(`tf-${t}`).className = t === tf ? "px-2 py-0.5 rounded text-[11px] font-semibold bg-indigo-600 text-white" : "px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-800 text-slate-300";
+      ["1m", "5m", "15m", "30m", "60m", "day"].forEach(t => {
+        const el = document.getElementById(`tf-${t}`);
+        if (el) {
+          el.className = t === tf
+            ? "px-2 py-0.5 rounded text-[11px] font-semibold bg-indigo-600 text-white shrink-0"
+            : "px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-800 text-slate-300 shrink-0";
+        }
       });
       loadChartData();
     }
+
+    function changeChartCount(val) {
+      state.chart.count = parseInt(val, 10);
+      loadChartData();
+    }
+
+    function toggleChartFullscreen() {
+      state.chart.fullscreen = !state.chart.fullscreen;
+      const modal = document.getElementById("chartModal");
+      const btn = document.getElementById("btnChartExpand");
+      modal.classList.toggle("chart-fullscreen", state.chart.fullscreen);
+      if (btn) btn.innerText = state.chart.fullscreen ? "축소" : "확대";
+      setTimeout(resizeChartToContainer, 60);
+    }
+
+    function resizeChartToContainer() {
+      const modal = document.getElementById("chartModal");
+      const container = document.getElementById("chartContainer");
+      if (!chartInstance || !modal || modal.classList.contains("hidden") || !container) return;
+      const w = container.clientWidth;
+      const h = container.clientHeight;
+      if (w > 0 && h > 0) {
+        chartInstance.applyOptions({ width: w, height: h });
+        chartInstance.timeScale().fitContent();
+      }
+    }
+
+    window.addEventListener("resize", () => { setTimeout(resizeChartToContainer, 80); });
+    window.addEventListener("orientationchange", () => { setTimeout(resizeChartToContainer, 220); });
 
     function toggleMA() {
       state.chart.showMA = !state.chart.showMA;
@@ -1742,7 +1943,7 @@
       const { category, symbol, tf } = state.chart;
       const container = document.getElementById("chartContainer");
       container.innerHTML = `<div class="h-full flex items-center justify-center text-xs text-slate-500">차트 데이터 불러오는 중...</div>`;
-      const res = await fetch(`/api/chart?category=${encodeURIComponent(category)}&symbol=${encodeURIComponent(symbol)}&timeframe=${tf}`, { headers: authHeaders() });
+      const res = await fetch(`/api/chart?category=${encodeURIComponent(category)}&symbol=${encodeURIComponent(symbol)}&timeframe=${tf}&count=${state.chart.count}`, { headers: authHeaders() });
       if (!res.ok) return;
       state.chart.candles = (await res.json()).candles || [];
       renderChartCanvas();
@@ -1763,7 +1964,7 @@
         width: container.clientWidth, height: container.clientHeight,
         layout: { background: { color: "#020617" }, textColor: "#94a3b8" },
         grid: { vertLines: { color: "#1e293b" }, horzLines: { color: "#1e293b" } },
-        timeScale: { timeVisible: tf === "1m" || tf === "15m", secondsVisible: false }
+        timeScale: { timeVisible: tf !== "day", secondsVisible: false }
       });
 
       const candleSeries = chartInstance.addCandlestickSeries({ upColor: "#ef4444", downColor: "#3b82f6", borderVisible: false, wickUpColor: "#ef4444", wickDownColor: "#3b82f6" });

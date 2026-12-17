@@ -4,15 +4,17 @@ import hashlib
 import hmac
 import json
 import os
+import smtplib
 import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Optional
 
 import httpx
 from bs4 import BeautifulSoup
-from fastapi import FastAPI, HTTPException, Header, Depends
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Header, Depends
 from fastapi.responses import HTMLResponse, FileResponse, Response
 from pydantic import BaseModel
 
@@ -39,6 +41,14 @@ CUSTOM_INDICES_FILE = DATA_DIR / "custom_indices.json"
 LOGO_FILE = BASE_DIR / "logo.png"
 
 SESSION_SECRET = os.environ.get("SESSION_SECRET", f"quantum-radar-{ADMIN_MASTER_PIN}")
+
+# 신규 회원가입 이메일 알림 설정 (Gmail SMTP 등)
+ADMIN_NOTIFY_EMAIL = os.environ.get("ADMIN_NOTIFY_EMAIL", "jabezhong@gmail.com")
+SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
+SMTP_USER = os.environ.get("SMTP_USER", "jabezhong@gmail.com")
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
+APP_PUBLIC_URL = os.environ.get("APP_PUBLIC_URL", "").rstrip("/")
 
 app = FastAPI(title="퀀텀결나라(주) 증시·지수 실시간 레이더")
 
@@ -84,6 +94,13 @@ class LoginRequest(BaseModel):
     device_id: Optional[str] = ""
 
 
+class RegisterRequest(BaseModel):
+    username: str
+    password: str
+    name: str
+    contact: Optional[str] = ""
+
+
 class AdminLoginRequest(BaseModel):
     pin: str
 
@@ -101,6 +118,7 @@ class UserUpdateRequest(BaseModel):
     name: str
     expires_at: str
     is_active: bool
+    status: Optional[str] = None
 
 
 class HoldingItem(BaseModel):
@@ -537,8 +555,42 @@ def get_market_session_status() -> dict:
 # ------------------------------------------
 # API 라우트
 # ------------------------------------------
+def send_signup_notification_email(name: str, username: str, contact: str, requested_at: str):
+    if not SMTP_PASSWORD:
+        print(f"[INFO] SMTP_PASSWORD 미설정 - 회원가입 승인 요청 이메일 발송 생략: {name} ({username})")
+        return
+    admin_url = f"{APP_PUBLIC_URL}/admin-qg" if APP_PUBLIC_URL else "/admin-qg"
+    msg = EmailMessage()
+    msg["Subject"] = f"[퀀텀증권] 신규 회원가입 승인 요청 - {name} ({username})"
+    msg["From"] = SMTP_USER
+    msg["To"] = ADMIN_NOTIFY_EMAIL
+    msg.set_content(
+        f"퀀텀결나라(주) 증시·지수 실시간 레이더 신규 회원가입 신청이 접수되었습니다.\n\n"
+        f"- 이름: {name}\n"
+        f"- 희망 아이디: {username}\n"
+        f"- 연락처/이메일: {contact or '(미입력)'}\n"
+        f"- 신청 일시(KST): {requested_at}\n\n"
+        f"관리자 승인 페이지에서 승인 또는 거절해 주세요:\n{admin_url}\n"
+    )
+    try:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as server:
+            server.ehlo()
+            server.starttls()
+            server.login(SMTP_USER, SMTP_PASSWORD)
+            server.send_message(msg)
+        print(f"[INFO] 회원가입 알림 이메일 발송 완료: {ADMIN_NOTIFY_EMAIL} <- {username}")
+    except Exception as exc:
+        print(f"[WARN] 회원가입 알림 이메일 발송 실패 ({username}): {exc}")
+
+
 @app.get("/", response_class=HTMLResponse)
 async def serve_frontend():
+    html_path = BASE_DIR / "index.html"
+    return HTMLResponse(content=html_path.read_text(encoding="utf-8"))
+
+
+@app.get("/admin-qg", response_class=HTMLResponse)
+async def serve_admin_frontend():
     html_path = BASE_DIR / "index.html"
     return HTMLResponse(content=html_path.read_text(encoding="utf-8"))
 
@@ -552,6 +604,53 @@ async def serve_logo():
     return Response(status_code=404)
 
 
+@app.post("/api/auth/register")
+async def user_register(req: RegisterRequest, background_tasks: BackgroundTasks):
+    username = req.username.strip()
+    password = req.password.strip()
+    name = req.name.strip()
+    contact = (req.contact or "").strip()
+
+    if not username or not password or not name:
+        raise HTTPException(status_code=400, detail="이름, 희망 아이디, 희망 비밀번호를 모두 입력해 주세요.")
+
+    users = load_json(USERS_FILE, {})
+    if username in users:
+        raise HTTPException(status_code=400, detail="이미 사용 중이거나 신청된 아이디입니다.")
+
+    now_dt = now_kst()
+    requested_at = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    default_expires = (now_dt + timedelta(days=365)).strftime("%Y-%m-%d")
+
+    users[username] = {
+        "username": username,
+        "password": password,
+        "name": name,
+        "contact": contact,
+        "is_active": False,
+        "status": "pending",
+        "device_id": None,
+        "expires_at": default_expires,
+        "requested_at": requested_at,
+        "created_at": requested_at,
+        "last_login_at": "",
+    }
+    save_json(USERS_FILE, users)
+
+    email_notified = bool(SMTP_PASSWORD)
+    if email_notified:
+        background_tasks.add_task(send_signup_notification_email, name, username, contact, requested_at)
+    else:
+        print(f"[INFO] 신규 회원가입 대기 등록됨 (SMTP 미설정): {name} ({username}), 연락처: {contact or '-'}")
+
+    return {
+        "ok": True,
+        "status": "pending",
+        "email_notified": email_notified,
+        "message": "회원가입 신청이 완료되었습니다. 관리자 승인 후 로그인할 수 있습니다.",
+    }
+
+
 @app.post("/api/auth/login")
 async def user_login(req: LoginRequest):
     users = load_json(USERS_FILE, {})
@@ -561,8 +660,8 @@ async def user_login(req: LoginRequest):
         raise HTTPException(status_code=401, detail="존재하지 않는 아이디입니다.")
     if user["password"] != req.password:
         raise HTTPException(status_code=401, detail="비밀번호가 올바르지 않습니다.")
-    if not user["is_active"]:
-        raise HTTPException(status_code=403, detail="승인 보류 또는 정지된 계정입니다. 관리자에게 문의하세요.")
+    if user.get("status") == "pending" or not user.get("is_active"):
+        raise HTTPException(status_code=403, detail="관리자 승인 대기 중입니다. 승인 완료 후 로그인할 수 있습니다.")
 
     today_str = now_kst().strftime("%Y-%m-%d")
     if user["expires_at"] < today_str:
@@ -594,10 +693,24 @@ async def verify_session(session=Depends(get_current_user)):
 # ------------------------------------------
 # 관리자 API
 # ------------------------------------------
+@app.get("/api/admin/notification-status")
+async def notification_status(session=Depends(require_admin)):
+    return {
+        "smtp_configured": bool(SMTP_PASSWORD),
+        "notify_email": ADMIN_NOTIFY_EMAIL,
+        "smtp_host": SMTP_HOST,
+        "smtp_port": SMTP_PORT,
+        "smtp_user": SMTP_USER,
+        "app_public_url": APP_PUBLIC_URL,
+    }
+
+
 @app.get("/api/admin/users")
 async def list_users(session=Depends(require_admin)):
     users = load_json(USERS_FILE, {})
-    return [{"username": k, **v} for k, v in users.items()]
+    items = [{"username": k, **v} for k, v in users.items()]
+    items.sort(key=lambda u: (0 if u.get("status") == "pending" else 1, u.get("requested_at", u.get("created_at", ""))))
+    return items
 
 
 @app.post("/api/admin/users/add")
@@ -630,6 +743,12 @@ async def update_user(req: UserUpdateRequest, session=Depends(require_admin)):
     user["name"] = req.name
     user["expires_at"] = req.expires_at
     user["is_active"] = req.is_active
+    if req.status is not None:
+        user["status"] = req.status
+    elif req.is_active:
+        user["status"] = "approved"
+    else:
+        user["status"] = "suspended"
     if req.password:
         user["password"] = req.password
 
@@ -899,13 +1018,51 @@ async def get_batch_quotes(req: QuotesRequest, session=Depends(get_current_user)
     return {"quotes": quotes}
 
 
-async def fetch_yahoo_candles(client: httpx.AsyncClient, yahoo_sym: str, timeframe: str) -> list:
+KR_INDEX_YAHOO_MAP = {
+    "KOSPI": "^KS11",
+    "KOSDAQ": "^KQ11",
+    "KPI200": "^KS200",
+}
+
+TIMEFRAME_MINUTES = {
+    "1m": 1,
+    "5m": 5,
+    "15m": 15,
+    "30m": 30,
+    "60m": 60,
+}
+
+
+def aggregate_candles(parsed: list, minutes: int) -> list:
+    if minutes <= 1 or not parsed:
+        return parsed
+    step = minutes * 60
+    buckets = {}
+    for p in parsed:
+        b_key = (p["time"] // step) * step
+        if b_key not in buckets:
+            buckets[b_key] = {**p, "time": b_key}
+        else:
+            buckets[b_key]["high"] = max(buckets[b_key]["high"], p["high"])
+            buckets[b_key]["low"] = min(buckets[b_key]["low"], p["low"])
+            buckets[b_key]["close"] = p["close"]
+            buckets[b_key]["volume"] += p["volume"]
+    return [buckets[k] for k in sorted(buckets.keys())]
+
+
+async def fetch_yahoo_candles(client: httpx.AsyncClient, yahoo_sym: str, timeframe: str, count: int = 180) -> list:
     if timeframe == "1m":
-        interval, yf_range = "1m", "1d"
+        interval, yf_range = "1m", "7d"
+    elif timeframe == "5m":
+        interval, yf_range = "5m", "60d"
     elif timeframe == "15m":
-        interval, yf_range = "15m", "5d"
+        interval, yf_range = "15m", "60d"
+    elif timeframe == "30m":
+        interval, yf_range = "30m", "60d"
+    elif timeframe == "60m":
+        interval, yf_range = "60m", "730d"
     else:
-        interval, yf_range = "1d", "6mo"
+        interval, yf_range = "1d", ("20y" if count == 0 else "10y")
 
     encoded = urllib.parse.quote(yahoo_sym, safe="")
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{encoded}?interval={interval}&range={yf_range}"
@@ -942,20 +1099,76 @@ async def fetch_yahoo_candles(client: httpx.AsyncClient, yahoo_sym: str, timefra
             "close": float(c),
             "volume": float(v),
         })
-    return candles[-180:]
+    return candles[-count:] if count > 0 else candles
+
+
+async def fetch_upbit_candles(client: httpx.AsyncClient, market: str, timeframe: str, count: int = 180) -> list:
+    ep_map = {
+        "1m": "minutes/1",
+        "5m": "minutes/5",
+        "15m": "minutes/15",
+        "30m": "minutes/30",
+        "60m": "minutes/60",
+        "day": "days",
+    }
+    ep = ep_map.get(timeframe, "minutes/15")
+    target = 1000 if count == 0 else min(max(count, 1), 1000)
+
+    all_rows = []
+    to_cursor = None
+    remaining = target
+    while remaining > 0 and len(all_rows) < target:
+        batch = min(remaining, 200)
+        url = f"https://api.upbit.com/v1/candles/{ep}?market={market}&count={batch}"
+        if to_cursor:
+            url += f"&to={urllib.parse.quote(to_cursor, safe='')}"
+        data = await fetch_json_safe(client, url)
+        if not isinstance(data, list) or not data:
+            break
+        all_rows.extend(data)
+        if len(data) < batch:
+            break
+        to_cursor = data[-1].get("candle_date_time_utc")
+        remaining = target - len(all_rows)
+        if not to_cursor:
+            break
+
+    candles = []
+    for row in reversed(all_rows[:target]):
+        ts = int(row.get("timestamp", 0) // 1000) + 9 * 3600
+        candles.append({
+            "time": ts,
+            "open": float(row["opening_price"]),
+            "high": float(row["high_price"]),
+            "low": float(row["low_price"]),
+            "close": float(row["trade_price"]),
+            "volume": float(row.get("candle_acc_trade_volume", 0)),
+        })
+    return candles
 
 
 @app.get("/api/chart")
-async def get_chart_data(category: str, symbol: str, timeframe: str = "15m", session=Depends(get_current_user)):
+async def get_chart_data(
+    category: str,
+    symbol: str,
+    timeframe: str = "15m",
+    count: int = 180,
+    session=Depends(get_current_user),
+):
+    if timeframe not in ("1m", "5m", "15m", "30m", "60m", "day"):
+        timeframe = "15m"
+    count = 0 if count <= 0 else min(count, 3000)
+    slice_limit = count if count > 0 else 0
+
     candles = []
     async with httpx.AsyncClient() as client:
         if category == "stock":
-            # 1) Naver Mobile JSON chart API (fast & reliable for minute15 / day)
-            if timeframe == "15m":
+            # 1) For 15m with small default count, try fast Naver Mobile JSON API first
+            if timeframe == "15m" and (0 < count <= 180):
                 nv_url = f"https://api.stock.naver.com/chart/domestic/item/{symbol}/minute15"
                 data = await fetch_json_safe(client, nv_url, headers=MOBILE_HEADERS)
                 if isinstance(data, list) and data:
-                    for row in data[-180:]:
+                    for row in data[-count:]:
                         dt_raw = str(row.get("localDateTime") or row.get("localDate", ""))
                         if len(dt_raw) == 14:
                             fmt = "%Y%m%d%H%M%S"
@@ -982,14 +1195,19 @@ async def get_chart_data(category: str, symbol: str, timeframe: str = "15m", ses
                         except Exception:
                             continue
 
-            # 2) Naver fchart XML (supports 8/12/14-digit timestamps for 1m/15m/day)
+            # 2) For larger minute ranges (5m/15m/30m/60m) or day, try Naver fchart XML
             if not candles:
-                is_minute = timeframe in ("1m", "15m")
+                is_minute = timeframe in TIMEFRAME_MINUTES
                 tf = "minute" if is_minute else "day"
-                count = 180 if timeframe == "day" else 300
-                url = f"https://fchart.stock.naver.com/sise.nhn?symbol={symbol}&timeframe={tf}&count={count}&requestType=0"
+                if is_minute:
+                    mins = TIMEFRAME_MINUTES[timeframe]
+                    req_count = 3000 if count == 0 else min(max(count * mins, 300), 3000)
+                else:
+                    req_count = 2000 if count == 0 else min(max(count, 180), 2000)
+
+                url = f"https://fchart.stock.naver.com/sise.nhn?symbol={symbol}&timeframe={tf}&count={req_count}&requestType=0"
                 try:
-                    resp = await client.get(url, headers=HEADERS, timeout=8.0)
+                    resp = await client.get(url, headers=HEADERS, timeout=10.0)
                     soup = BeautifulSoup(resp.content.decode("euc-kr", errors="replace"), "html.parser")
                     parsed = []
                     for it in soup.find_all("item"):
@@ -1010,76 +1228,63 @@ async def get_chart_data(category: str, symbol: str, timeframe: str = "15m", ses
                         parsed.append({
                             "time": ts, "open": float(o), "high": float(h), "low": float(l), "close": float(c), "volume": v,
                         })
-
-                    if timeframe == "15m" and len(parsed) > 15:
-                        buckets = {}
-                        for p in parsed:
-                            b_key = (p["time"] // 900) * 900
-                            if b_key not in buckets:
-                                buckets[b_key] = {**p, "time": b_key}
-                            else:
-                                buckets[b_key]["high"] = max(buckets[b_key]["high"], p["high"])
-                                buckets[b_key]["low"] = min(buckets[b_key]["low"], p["low"])
-                                buckets[b_key]["close"] = p["close"]
-                                buckets[b_key]["volume"] += p["volume"]
-                        candles = list(buckets.values())[-180:]
+                    if is_minute:
+                        agg = aggregate_candles(parsed, TIMEFRAME_MINUTES[timeframe])
+                        candles = agg[-slice_limit:] if slice_limit > 0 else agg
                     else:
-                        candles = parsed[-180:]
+                        candles = parsed[-slice_limit:] if slice_limit > 0 else parsed
                 except Exception:
                     candles = []
 
             # 3) Yahoo Finance v8 fallback (.KS for KOSPI/ETF, .KQ for KOSDAQ)
             if not candles:
                 for suffix in (".KS", ".KQ"):
-                    candles = await fetch_yahoo_candles(client, f"{symbol}{suffix}", timeframe)
+                    candles = await fetch_yahoo_candles(client, f"{symbol}{suffix}", timeframe, count=count)
                     if candles:
                         break
 
         elif category == "crypto":
-            ep = "minutes/1" if timeframe == "1m" else ("minutes/15" if timeframe == "15m" else "days")
-            url = f"https://api.upbit.com/v1/candles/{ep}?market={symbol}&count=180"
-            data = await fetch_json_safe(client, url)
-            if isinstance(data, list):
-                for row in reversed(data):
-                    ts = int(row.get("timestamp", 0) // 1000) + 9 * 3600
-                    candles.append({
-                        "time": ts,
-                        "open": float(row["opening_price"]),
-                        "high": float(row["high_price"]),
-                        "low": float(row["low_price"]),
-                        "close": float(row["trade_price"]),
-                        "volume": float(row.get("candle_acc_trade_volume", 0)),
-                    })
+            candles = await fetch_upbit_candles(client, symbol, timeframe, count=count)
 
         elif category == "kr_index":
-            tf = "minute1" if timeframe == "1m" else ("minute15" if timeframe == "15m" else "day")
-            url = f"https://api.stock.naver.com/chart/domestic/index/{symbol}/{tf}"
-            data = await fetch_json_safe(client, url)
-            if isinstance(data, list):
-                for row in data[-180:]:
-                    dt_raw = str(row.get("localDateTime") or row.get("localDate", ""))
-                    fmt = "%Y%m%d%H%M%S" if len(dt_raw) == 14 else "%Y%m%d"
-                    try:
-                        ts = int(datetime.strptime(dt_raw, fmt).replace(tzinfo=KST).timestamp()) + 9 * 3600
-                        vol = float(row.get("accumulatedTradingVolume") or row.get("tradingVolume") or 0)
-                        candles.append({
-                            "time": ts,
-                            "open": float(row["openPrice"]),
-                            "high": float(row["highPrice"]),
-                            "low": float(row["lowPrice"]),
-                            "close": float(row["closePrice"]),
-                            "volume": vol,
-                        })
-                    except Exception:
-                        continue
+            # Use Yahoo Finance v8 for all 6 timeframes on major KR indices, with Naver API backup
+            yahoo_sym = KR_INDEX_YAHOO_MAP.get(symbol)
+            if yahoo_sym:
+                candles = await fetch_yahoo_candles(client, yahoo_sym, timeframe, count=count)
+
+            if not candles:
+                nv_tf = "minute1" if timeframe == "1m" else ("minute15" if timeframe == "15m" else "day")
+                if timeframe in ("1m", "15m", "day"):
+                    url = f"https://api.stock.naver.com/chart/domestic/index/{symbol}/{nv_tf}"
+                    data = await fetch_json_safe(client, url, headers=MOBILE_HEADERS)
+                    if isinstance(data, list):
+                        src_rows = data[-slice_limit:] if slice_limit > 0 else data
+                        for row in src_rows:
+                            dt_raw = str(row.get("localDateTime") or row.get("localDate", ""))
+                            fmt = "%Y%m%d%H%M%S" if len(dt_raw) == 14 else "%Y%m%d"
+                            try:
+                                ts = int(datetime.strptime(dt_raw, fmt).replace(tzinfo=KST).timestamp()) + 9 * 3600
+                                vol = float(row.get("accumulatedTradingVolume") or row.get("tradingVolume") or 0)
+                                candles.append({
+                                    "time": ts,
+                                    "open": float(row["openPrice"]),
+                                    "high": float(row["highPrice"]),
+                                    "low": float(row["lowPrice"]),
+                                    "close": float(row["closePrice"]),
+                                    "volume": vol,
+                                })
+                            except Exception:
+                                continue
 
         else:
             yahoo_sym = YAHOO_SYMBOL_MAP.get(symbol, symbol)
-            candles = await fetch_yahoo_candles(client, yahoo_sym, timeframe)
+            candles = await fetch_yahoo_candles(client, yahoo_sym, timeframe, count=count)
 
     unique_map = {c["time"]: c for c in candles}
-    return {"candles": [unique_map[k] for k in sorted(unique_map.keys())]}
-
+    ordered = [unique_map[k] for k in sorted(unique_map.keys())]
+    if slice_limit > 0:
+        ordered = ordered[-slice_limit:]
+    return {"candles": ordered, "timeframe": timeframe, "count": len(ordered)}
 
 # ------------------------------------------
 # 4. 한·미 주요 경제지표 일정 API
