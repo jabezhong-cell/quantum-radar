@@ -549,6 +549,19 @@
           </div>
           <button onclick="toggleVolume()" id="btnToggleVol" class="px-1.5 py-0.5 rounded font-semibold bg-sky-600/20 text-sky-300 border border-sky-500/40">거래량 ON</button>
         </div>
+
+        <div class="flex items-center justify-between gap-2 pt-1 border-t border-slate-800/80">
+          <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span class="font-bold text-slate-400">TEMA</span>
+            <span style="color:#22d3ee"><span id="temaP1Label">80</span>: <b id="tema1Val">-</b></span>
+            <span style="color:#fb7185"><span id="temaP3Label">400</span>: <b id="tema3Val">-</b></span>
+            <button type="button" id="temaBarHint" onclick="applyRecommendedTEMACount()" class="hidden px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-400/40 text-[9px] font-semibold">봉 개수 부족 → 최대/500봉 선택 권장</button>
+          </div>
+          <div class="flex items-center gap-1 shrink-0">
+            <button onclick="openTEMASettings()" id="btnTEMASettings" class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">설정</button>
+            <button onclick="toggleTEMA()" id="btnToggleTEMA" class="px-1.5 py-0.5 rounded font-semibold bg-cyan-600/20 text-cyan-300 border border-cyan-500/40">TEMA ON</button>
+          </div>
+        </div>
       </div>
 
       <div id="chartContainer" class="w-full h-64 bg-slate-950 rounded-xl overflow-hidden border border-slate-800"></div>
@@ -652,7 +665,10 @@
       yesterday: { market: "kospi", type: "volume", showAll: false },
       chart: {
         category: "stock", symbol: "", name: "", sub: "", tf: "15m", count: 180,
-        showMA: true, showFib: true, showVol: true, fibLookback: 0, fullscreen: false, candles: []
+        showMA: true, showFib: true, showVol: true, fibLookback: 0, fullscreen: false, candles: [],
+        showTEMA: localStorage.getItem("tema_enabled") !== "0",
+        temaP1: Math.max(2, parseInt(localStorage.getItem("tema_p1") || "80", 10) || 80),
+        temaP3: Math.max(3, parseInt(localStorage.getItem("tema_p3") || "400", 10) || 400)
       }
     };
     let chartInstance = null;
@@ -948,8 +964,13 @@
       bannerTarget = { category: payload.category, symbol: payload.symbol, name: payload.name, sub: `현재가 ${fmtPrice(payload.currentPrice)}` };
       document.getElementById("alertTag").innerText = payload.tag;
       document.getElementById("alertTime").innerText = new Date().toTimeString().slice(0, 5);
-      document.getElementById("alertHeadline").innerText = `${payload.name} — 피보나치 ${payload.levelLabel} 도달!`;
-      document.getElementById("alertSubline").innerText = `현재가 ${fmtPrice(payload.currentPrice)} (목표선 ${fmtPrice(payload.targetPrice)})`;
+      if (payload.type === "tema") {
+        document.getElementById("alertHeadline").innerText = `${payload.name} — ${payload.headline}`;
+        document.getElementById("alertSubline").innerText = `현재가 ${fmtPrice(payload.currentPrice)} (TEMA${state.chart.temaP1} ${fmtPrice(payload.tema1Val)} / TEMA${state.chart.temaP3} ${fmtPrice(payload.tema3Val)})`;
+      } else {
+        document.getElementById("alertHeadline").innerText = `${payload.name} — 피보나치 ${payload.levelLabel} 도달!`;
+        document.getElementById("alertSubline").innerText = `현재가 ${fmtPrice(payload.currentPrice)} (목표선 ${fmtPrice(payload.targetPrice)})`;
+      }
       const banner = document.getElementById("topAlertBanner");
       banner.classList.remove("hidden");
       appendAlertLog(payload);
@@ -1263,7 +1284,7 @@
       updateWatchCountBadge();
       for (const t of targets) {
         try {
-          const res = await fetch(`/api/chart?category=${encodeURIComponent(t.category)}&symbol=${encodeURIComponent(t.symbol)}&timeframe=15m`, { headers: authHeaders() });
+          const res = await fetch(`/api/chart?category=${encodeURIComponent(t.category)}&symbol=${encodeURIComponent(t.symbol)}&timeframe=15m&count=500`, { headers: authHeaders() });
           if (!res.ok) continue;
           const candles = (await res.json()).candles || [];
           if (candles.length < 10) continue;
@@ -1282,6 +1303,36 @@
             alertCooldowns[cdKey] = Date.now();
             showTopFibBanner({ tag: t.tag, category: t.category, symbol: t.symbol, name: t.name, levelLabel: chk.label, targetPrice: chk.price, currentPrice: lastClose });
             break;
+          }
+          // TEMA Golden/Dead Cross Radar
+          const p1 = state.chart.temaP1 || 80;
+          const p3 = state.chart.temaP3 || 400;
+          if (candles.length >= Math.max(p1, p3) + 2) {
+            const t1 = calcTEMA(candles, p1);
+            const t3 = calcTEMA(candles, p3);
+            const crosses = detectTEMACrosses(t1, t3);
+            const lastCross = crosses.length ? crosses[crosses.length - 1] : null;
+            const latestTime = candles[candles.length - 1].time;
+            if (lastCross && lastCross.time === latestTime) {
+              const cdKey = `tema:${t.category}:${t.symbol}:${lastCross.dir}`;
+              if (!alertCooldowns[cdKey] || Date.now() - alertCooldowns[cdKey] >= 900000) {
+                alertCooldowns[cdKey] = Date.now();
+                const isGolden = lastCross.dir === "golden";
+                showTopFibBanner({
+                  type: "tema",
+                  tag: t.tag,
+                  category: t.category,
+                  symbol: t.symbol,
+                  name: t.name,
+                  levelLabel: isGolden ? "TEMA↑" : "TEMA↓",
+                  headline: isGolden ? `TEMA 골든크로스 (${p1}/${p3})` : `TEMA 데드크로스 (${p1}/${p3})`,
+                  targetPrice: lastCross.v3,
+                  currentPrice: lastClose,
+                  tema1Val: lastCross.v1,
+                  tema3Val: lastCross.v3
+                });
+              }
+            }
           }
           await new Promise(r => setTimeout(r, 250));
         } catch (e) {}
@@ -1872,11 +1923,119 @@
       return result;
     }
 
+    function calcEMAFromValues(values, period) {
+      const out = new Array(values.length).fill(null);
+      if (!values.length || period < 1) return out;
+      const k = 2 / (period + 1);
+      let prev = null;
+      for (let i = 0; i < values.length; i++) {
+        const v = values[i];
+        if (v === null || v === undefined || !Number.isFinite(v)) continue;
+        prev = prev === null ? v : (v * k + prev * (1 - k));
+        out[i] = prev;
+      }
+      return out;
+    }
+
+    function calcTEMA(candles, period) {
+      if (!Array.isArray(candles) || candles.length === 0 || period < 1) return [];
+      const closes = candles.map(c => Number(c.close));
+      const ema1 = calcEMAFromValues(closes, period);
+      const ema2 = calcEMAFromValues(ema1, period);
+      const ema3 = calcEMAFromValues(ema2, period);
+      const result = [];
+      const startIdx = Math.min(period - 1, Math.max(0, candles.length - 1));
+      for (let i = startIdx; i < candles.length; i++) {
+        if (ema1[i] !== null && ema2[i] !== null && ema3[i] !== null) {
+          const val = 3 * ema1[i] - 3 * ema2[i] + ema3[i];
+          if (Number.isFinite(val)) {
+            result.push({ time: candles[i].time, value: val });
+          }
+        }
+      }
+      return result;
+    }
+
+    function detectTEMACrosses(tema1, tema3) {
+      const map1 = new Map(tema1.map(p => [p.time, p.value]));
+      const map3 = new Map(tema3.map(p => [p.time, p.value]));
+      const commonTimes = tema3.map(p => p.time).filter(t => map1.has(t));
+      const crosses = [];
+      for (let i = 1; i < commonTimes.length; i++) {
+        const prevT = commonTimes[i - 1], currT = commonTimes[i];
+        const prev1 = map1.get(prevT), prev3 = map3.get(prevT);
+        const curr1 = map1.get(currT), curr3 = map3.get(currT);
+        if (prev1 <= prev3 && curr1 > curr3) {
+          crosses.push({ time: currT, dir: "golden", v1: curr1, v3: curr3 });
+        } else if (prev1 >= prev3 && curr1 < curr3) {
+          crosses.push({ time: currT, dir: "dead", v1: curr1, v3: curr3 });
+        }
+      }
+      return crosses;
+    }
+
+    function updateTEMAButtonUI() {
+      const btn = document.getElementById("btnToggleTEMA");
+      if (btn) {
+        btn.innerText = state.chart.showTEMA ? "TEMA ON" : "TEMA OFF";
+        btn.className = state.chart.showTEMA
+          ? "px-1.5 py-0.5 rounded font-semibold bg-cyan-600/20 text-cyan-300 border border-cyan-500/40"
+          : "px-1.5 py-0.5 rounded font-semibold bg-slate-800 text-slate-400 border border-slate-700";
+      }
+      const p1El = document.getElementById("temaP1Label");
+      const p3El = document.getElementById("temaP3Label");
+      if (p1El) p1El.innerText = String(state.chart.temaP1);
+      if (p3El) p3El.innerText = String(state.chart.temaP3);
+    }
+
+    function applyRecommendedTEMACount() {
+      const targetCount = state.chart.temaP3 > 450 ? 0 : 500;
+      state.chart.count = targetCount;
+      const sel = document.getElementById("chartCountSelect");
+      if (sel) sel.value = String(targetCount);
+      loadChartData();
+    }
+
+    function toggleTEMA() {
+      state.chart.showTEMA = !state.chart.showTEMA;
+      localStorage.setItem("tema_enabled", state.chart.showTEMA ? "1" : "0");
+      updateTEMAButtonUI();
+      if (state.chart.showTEMA && state.chart.candles.length > 0 && state.chart.candles.length < state.chart.temaP3 && state.chart.count > 0 && state.chart.count < 500) {
+        applyRecommendedTEMACount();
+        return;
+      }
+      renderChartCanvas();
+    }
+
+    function openTEMASettings() {
+      const raw1 = prompt(`TEMA 단기 기간을 입력하세요 (기본 80):`, String(state.chart.temaP1));
+      if (raw1 === null) return;
+      const p1 = parseInt(raw1.trim(), 10);
+      if (!Number.isFinite(p1) || p1 < 2 || p1 > 2000) {
+        alert("단기 기간은 2~2000 사이의 정수로 입력해 주세요.");
+        return;
+      }
+      const raw3 = prompt(`TEMA 장기 기간을 입력하세요 (기본 400):`, String(state.chart.temaP3));
+      if (raw3 === null) return;
+      const p3 = parseInt(raw3.trim(), 10);
+      if (!Number.isFinite(p3) || p3 < 3 || p3 > 3000) {
+        alert("장기 기간은 3~3000 사이의 정수로 입력해 주세요.");
+        return;
+      }
+      state.chart.temaP1 = Math.min(p1, p3);
+      state.chart.temaP3 = Math.max(p1, p3);
+      localStorage.setItem("tema_p1", String(state.chart.temaP1));
+      localStorage.setItem("tema_p3", String(state.chart.temaP3));
+      updateTEMAButtonUI();
+      renderChartCanvas();
+    }
+
     function openChart(category, symbol, name, sub) {
       state.chart = { ...state.chart, category, symbol, name, sub };
       document.getElementById("chartTitle").innerText = name;
       document.getElementById("chartSub").innerText = sub;
       document.getElementById("btnChartStar").innerText = isWatched(category, symbol) ? "★" : "☆";
+      updateTEMAButtonUI();
       document.getElementById("chartModal").classList.remove("hidden");
       loadChartData();
     }
@@ -2018,6 +2177,39 @@
           candleSeries.createPriceLine({ price: fl.price, color: fl.color, lineWidth: fl.title === "0.618" || fl.title === "0.382" ? 1.5 : 1, lineStyle: fl.style, axisLabelVisible: true, title: fl.title });
         });
       }
+      // TEMA 오버레이 및 골든/데드 크로스 마커
+      updateTEMAButtonUI();
+      const { showTEMA, temaP1, temaP3 } = state.chart;
+      const temaHint = document.getElementById("temaBarHint");
+      const tema1El = document.getElementById("tema1Val");
+      const tema3El = document.getElementById("tema3Val");
+      const needHint = candles.length < temaP3;
+      if (temaHint) temaHint.classList.toggle("hidden", !needHint);
+
+      const tema1 = candles.length >= temaP1 ? calcTEMA(candles, temaP1) : [];
+      const tema3 = candles.length >= temaP3 ? calcTEMA(candles, temaP3) : [];
+      if (tema1El) tema1El.innerText = tema1.length ? fmtPrice(tema1[tema1.length - 1].value) : "-";
+      if (tema3El) tema3El.innerText = tema3.length ? fmtPrice(tema3[tema3.length - 1].value) : "-";
+
+      if (showTEMA) {
+        if (tema1.length) {
+          const t1Line = chartInstance.addLineSeries({ color: "#22d3ee", lineWidth: 1.8, priceLineVisible: false, lastValueVisible: false });
+          t1Line.setData(tema1);
+        }
+        if (tema3.length) {
+          const t3Line = chartInstance.addLineSeries({ color: "#fb7185", lineWidth: 1.8, priceLineVisible: false, lastValueVisible: false });
+          t3Line.setData(tema3);
+        }
+        if (tema1.length >= 2 && tema3.length >= 2) {
+          const crosses = detectTEMACrosses(tema1, tema3);
+          const markers = crosses.map(c => c.dir === "golden"
+            ? { time: c.time, position: "belowBar", color: "#f87171", shape: "arrowUp", text: "TEMA↑" }
+            : { time: c.time, position: "aboveBar", color: "#60a5fa", shape: "arrowDown", text: "TEMA↓" }
+          );
+          candleSeries.setMarkers(markers);
+        }
+      }
+
       chartInstance.timeScale().fitContent();
     }
 
