@@ -1531,7 +1531,7 @@
         const pMkt = (prevSec && prevSec[mkt]) || {};
         const nMkt = nextSec[mkt] || {};
         const mOut = { ...pMkt, ...nMkt };
-        for (const tp of ["gainers", "volume", "value"]) {
+        for (const tp of ["volume", "rise", "fall"]) {
           const nArr = Array.isArray(nMkt[tp]) ? nMkt[tp] : [];
           const pArr = Array.isArray(pMkt[tp]) ? pMkt[tp] : [];
           mOut[tp] = (nArr.length === 0 && pArr.length > 0) ? pArr : nArr;
@@ -1641,7 +1641,10 @@
       const container = document.getElementById(`list-${tab}`);
       if (!allItems.length) {
         if (!container.dataset.hasRows) {
-          container.innerHTML = `<div class="text-center text-xs text-slate-500 py-8">데이터를 불러오는 중이거나 장 집계 전입니다.</div>`;
+          const emptyMsg = (tab === "yesterday" && appData.yesterday_date === "저장된 전일 마감 없음")
+            ? "아직 저장된 전일(15:30 KST) 마감 스냅샷이 없습니다."
+            : "데이터를 불러오는 중이거나 장 집계 전입니다.";
+          container.innerHTML = `<div class="text-center text-xs text-slate-500 py-8">${emptyMsg}</div>`;
         }
         return;
       }

@@ -555,15 +555,24 @@ async def get_all_domestic_rankings() -> dict:
     }
     CACHE["rankings"] = {"ts": now, "data": structured}
 
-    # 평일 KST 15:30 이후 정규장 마감 스냅샷을 거래일별로 기록
+    # 평일 KST 15:30 이후 정규장 마감 스냅샷을 거래일당 1회만 기록 (장중 덮어쓰기·히스토리 유실 방지)
     today_str = now_dt.strftime("%Y-%m-%d")
     hm = now_dt.hour * 100 + now_dt.minute
     if now_dt.weekday() < 5 and hm >= 1530 and structured["kospi"]["volume"]:
-        history = load_json(HISTORY_FILE, {})
-        history[today_str] = structured
-        for old_key in sorted(history.keys())[:-10]:
-            del history[old_key]
-        save_json(HISTORY_FILE, history)
+        try:
+            raw_history = load_json_strict(HISTORY_FILE, {})
+            history = raw_history if isinstance(raw_history, dict) else {}
+            if today_str not in history:
+                history[today_str] = structured
+                valid_dates = sorted(
+                    k for k, v in history.items()
+                    if isinstance(k, str) and len(k) == 10 and k[4] == "-" and k[7] == "-" and isinstance(v, dict)
+                )
+                for old_key in valid_dates[:-10]:
+                    history.pop(old_key, None)
+                save_json(HISTORY_FILE, history)
+        except Exception as e:
+            print(f"[WARN] closing snapshot save skipped: {e}")
 
     return structured
 
@@ -1324,7 +1333,12 @@ async def get_dashboard_data(session=Depends(get_current_user)):
         get_global_and_domestic_indices(),
     )
     history = load_json(HISTORY_FILE, {})
-    dates = sorted(history.keys())
+    if not isinstance(history, dict):
+        history = {}
+    dates = sorted(
+        k for k, v in history.items()
+        if isinstance(k, str) and len(k) == 10 and k[4] == "-" and k[7] == "-" and isinstance(v, dict)
+    )
     now_dt = now_kst()
     today_str = now_dt.strftime("%Y-%m-%d")
 
@@ -1332,12 +1346,13 @@ async def get_dashboard_data(session=Depends(get_current_user)):
     if prev_dates:
         y_date = prev_dates[-1]
         yesterday_data = history[y_date]
-    elif dates:
-        y_date = dates[-1]
-        yesterday_data = history[y_date]
     else:
-        y_date = f"{now_dt.strftime('%Y-%m-%d')} (최근 기준)"
-        yesterday_data = rankings
+        y_date = "저장된 전일 마감 없음"
+        yesterday_data = {
+            "updated_at": "",
+            "kospi": {"volume": [], "rise": [], "fall": []},
+            "kosdaq": {"volume": [], "rise": [], "fall": []},
+        }
 
     return {
         "session": get_market_session_status(),
