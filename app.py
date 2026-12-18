@@ -874,6 +874,47 @@ async def serve_logo():
     return Response(status_code=404)
 
 
+@app.get("/manifest.json")
+async def serve_manifest():
+    manifest_file = BASE_DIR / "manifest.json"
+    if manifest_file.exists():
+        return FileResponse(manifest_file, media_type="application/manifest+json", headers={"Cache-Control": "no-cache"})
+    return Response(status_code=404)
+
+
+@app.get("/sw.js")
+async def serve_sw():
+    sw_file = BASE_DIR / "sw.js"
+    if sw_file.exists():
+        return FileResponse(
+            sw_file,
+            media_type="application/javascript",
+            headers={
+                "Service-Worker-Allowed": "/",
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+            },
+        )
+    return Response(status_code=404)
+
+
+@app.get("/icon-192.png")
+async def serve_icon_192():
+    f = BASE_DIR / "icon-192.png"
+    return FileResponse(f, media_type="image/png") if f.exists() else Response(status_code=404)
+
+
+@app.get("/icon-512.png")
+async def serve_icon_512():
+    f = BASE_DIR / "icon-512.png"
+    return FileResponse(f, media_type="image/png") if f.exists() else Response(status_code=404)
+
+
+@app.get("/apple-touch-icon.png")
+async def serve_apple_touch_icon():
+    f = BASE_DIR / "apple-touch-icon.png"
+    return FileResponse(f, media_type="image/png") if f.exists() else Response(status_code=404)
+
+
 @app.post("/api/auth/register")
 async def user_register(req: RegisterRequest, background_tasks: BackgroundTasks):
     username = req.username.strip()

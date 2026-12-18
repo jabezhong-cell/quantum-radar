@@ -1,0 +1,32 @@
+{
+  "name": "퀀텀증권 · 실시간 타점 레이더",
+  "short_name": "퀀텀증권",
+  "description": "실시간 국내외 증시·지수, 피보나치·TEMA 타점 레이더 및 보유/관심종목 통합 관리",
+  "start_url": "/",
+  "scope": "/",
+  "display": "minimal-ui",
+  "orientation": "any",
+  "background_color": "#0b0f1e",
+  "theme_color": "#0b0f1e",
+  "lang": "ko",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
